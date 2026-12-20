@@ -81,6 +81,21 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
 
 
 TASTE_REVIEW_BELOW = 0.15
+SUBJECT_ABS_REJECT = 0.10
+
+
+def _subject_verdict(v: "Verdict", m: dict, preset: Preset, subj_median: float | None) -> None:
+    """No clear face: judge focus on the main subject (bird, dog, car, person from behind)."""
+    subj = m.get("subject")
+    if not subj or _main_faces(m):
+        return
+    s = subj["sharpness"]
+    rel = s / subj_median if subj_median else 1.0
+    what = subj["label"]
+    if s < SUBJECT_ABS_REJECT or rel < preset.rel_reject_below:
+        v.worsen(REJECT, f"the main subject ({what}) is out of focus")
+    elif rel < preset.rel_review_below:
+        v.worsen(REVIEW, f"the main subject ({what}) is slightly soft")
 
 
 def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) -> dict[str, Verdict]:
@@ -90,6 +105,8 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) 
     shoot_median = median(_sharp(m, preset) for m in measurements.values()) or 1e-6
     face_scores = [_face_focus(f) for m in measurements.values() for _, f in _main_faces(m)]
     face_median = median(face_scores) if len(face_scores) >= 3 else None
+    subj_scores = [m["subject"]["sharpness"] for m in measurements.values() if m.get("subject") and not _main_faces(m)]
+    subj_median = median(subj_scores) if len(subj_scores) >= 3 else None
     out: dict[str, Verdict] = {}
     for path, m in measurements.items():
         v = Verdict(KEEP)
@@ -108,6 +125,8 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) 
             v.worsen(REVIEW, "very dark: check if it can be rescued")
         if preset.judge_faces:
             _faces_verdict(v, m, preset, face_median)
+        if not preset.judge_whole_frame:
+            _subject_verdict(v, m, preset, subj_median)
         if style_model is not None:
             from .style import features
 

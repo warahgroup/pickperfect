@@ -15,12 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import checks, embeddings, faces, xmp
+from . import checks, embeddings, faces, subjects, xmp
 from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 8           # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 9           # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
@@ -116,6 +116,11 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     except faces_errors() as e:  # face step failing must not lose the photo
         res["faces"] = []
         res["faces_error"] = f"{type(e).__name__}: {e}"
+    try:
+        res["subject"] = subjects.main_subject(img.bgr, img.detail)
+    except faces_errors() as e:
+        res["subject"] = None
+        res["faces_error"] = res.get("faces_error") or f"{type(e).__name__}: {e}"
     res["faces_s"] = round(time.perf_counter() - t2, 3)
     t3 = time.perf_counter()
     res["phash"] = embeddings.phash(img.bgr)

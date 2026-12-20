@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: models-v3-${{ hashFiles('src/pickperfect/models.py') }}
+          key: models-v4-${{ hashFiles('src/pickperfect/models.py') }}
       - name: Fetch models
         run: python tools/fetch_models.py
       - name: Fetch a real sample RAW (Nikon NEF)

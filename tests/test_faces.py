@@ -91,3 +91,14 @@ def test_cull_to_target_keeps_best_and_respects_manual():
     assert sum(1 for p, v in final.items() if v == KEEP and p != "p0") == 3
     assert final["p9"] == KEEP and final["p8"] == KEEP and final["p7"] == KEEP
     assert final["p1"] == REVIEW and final["bad"] == REJECT and "p0" not in ch
+
+
+def test_soft_subject_without_face_is_rejected():
+    def m(sharp_subject):
+        return {**_m([]), "subject": {"label": "bird", "score": 0.9, "box": [0.3, 0.3, 0.3, 0.3], "sharpness": sharp_subject}}
+
+    ms = {f"p{i}": m(0.5) for i in range(5)}
+    ms["soft"] = m(0.12)
+    v = decide_all(ms, get_preset("wildlife"))
+    assert v["soft"].verdict == REJECT and "bird" in v["soft"].reasons[0]
+    assert v["p0"].verdict == KEEP

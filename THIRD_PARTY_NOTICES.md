@@ -14,5 +14,9 @@ the notices below must ship with the app.
 | MediaPipe + Face Landmarker model | blink, smile, eye landmarks | Apache 2.0 |
 | YuNet face detector (OpenCV Zoo) | finding faces | MIT |
 | DINOv2-small (Meta), ONNX export by onnx-community | duplicates and bursts | Apache 2.0 |
+| SigLIP 2 base (Google), ONNX export by onnx-community | learning your style | Apache 2.0 |
+| RetinaFace ResNet-50 (biubug6/Pytorch_Retinaface), ONNX export | small faces | MIT |
+| RF-DETR base (Roboflow), ONNX export by onnx-community | main subject when there is no face | Apache 2.0 |
+| PySide6 / Qt 6 | app window | LGPL 3.0 (dynamically linked) |
 
 Full licence texts are included in the installer's `licenses` folder.

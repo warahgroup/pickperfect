@@ -55,6 +55,12 @@ MODELS: dict[str, ModelFile] = {
             "ea3f7d12894980d52d3fd7f3f5cab463d48e9cfbcc06f40616bdeeab3e3f31d1",
             "MIT (biubug6/Pytorch_Retinaface ResNet-50, ONNX export by nakamura196)",
         ),
+        ModelFile(
+            "rfdetr_base.onnx",
+            "https://huggingface.co/onnx-community/rfdetr_base-ONNX/resolve/7b18fa82ba7b1d6bc9446518cf2cc1d991097a3f/onnx/model.onnx",
+            "48b9502c04be895713efc0579c8904e69a97b3e03413a2f5aab1bdecda7e36ff",
+            "Apache 2.0 (Roboflow RF-DETR base, ONNX export by onnx-community)",
+        ),
     ]
 }
 
