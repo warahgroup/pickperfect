@@ -15,6 +15,21 @@ It never deletes anything.
 | 5 | Optional "learn my style" | planned |
 | 6 | Windows installer (.exe) | planned |
 
+## The app
+
+Download `PickPerfect-Setup-x.y.z.exe` from the latest **Build Windows installer** run on GitHub
+(Actions tab, artifact "PickPerfect-Setup"), run it, and open PickPerfect from the Start menu.
+
+1. Drop a shoot folder on the window (or click **Choose folder…**).
+2. Pick the type of shoot and how strict to be, then **Start culling**.
+3. Go through **Keep / Review / Reject**. Change any decision with **P**, **R**, **X**; arrow keys move.
+4. **Save ratings for Lightroom** writes XMP sidecars, or **Sort into folders** moves files into
+   `1_Keep`, `2_Review`, `3_Reject` (nothing is deleted; `pickperfect undo <folder>` moves them back).
+
+Windows shows "Windows protected your PC" for unsigned apps: click **More info → Run anyway**.
+
+Run from source: `pip install -e . && python tools/fetch_models.py && pickperfect-app`.
+
 ## How it stays fast with 30 MB+ RAW files
 
 Every camera RAW file contains a full-size JPEG preview. PickPerfect reads only that preview,

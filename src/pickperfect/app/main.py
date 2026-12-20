@@ -1,0 +1,768 @@
+"""PickPerfect desktop app (Windows first)."""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import sys
+import time
+import traceback
+from collections import OrderedDict
+from pathlib import Path
+
+from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRunnable, QSettings, QSize, Qt,
+                            QThread, QThreadPool, QTimer, Signal)
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QListView, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QStackedWidget, QStyle, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
+
+from .. import __version__, overrides
+from ..decide import KEEP, REJECT, REVIEW
+from ..presets import PRESETS, get_preset
+from ..scan import ScanResult, apply_folders, apply_xmp, final_verdict, find_images, scan, thumb_path, write_report
+from . import theme
+
+APP_NAME = "PickPerfect"
+ORG = "PickPerfect"
+
+
+def resource(name: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    p = base / "assets" / name
+    return p if p.exists() else Path(__file__).resolve().parent / "assets" / name
+
+
+# ----------------------------------------------------------------- scanning
+
+
+class ScanWorker(QObject):
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, folder: Path, shoot: str, strictness: str, recursive: bool):
+        super().__init__()
+        self.folder, self.shoot, self.strictness, self.recursive = folder, shoot, strictness, recursive
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        try:
+            res = scan(self.folder, get_preset(self.shoot, self.strictness), recursive=self.recursive,
+                       progress=lambda d, t, _n: self.progress.emit(d, t), cancel=lambda: self._stop,
+                       thumbnails=True)
+            write_report(res)
+            self.finished.emit(res)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+# ----------------------------------------------------------------- results model
+
+
+class Item:
+    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error")
+
+    def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None):
+        self.path, self.name, self.verdict, self.reasons = path, name, verdict, reasons
+        self.group, self.group_size, self.best, self.error = group, group_size, best, error
+
+
+class ThumbLoader(QRunnable):
+    def __init__(self, key: str, file: Path, sink: "ThumbSink"):
+        super().__init__()
+        self.key, self.file, self.sink = key, file, sink
+
+    def run(self) -> None:
+        img = QImage(str(self.file))
+        self.sink.loaded.emit(self.key, img)
+
+
+class ThumbSink(QObject):
+    loaded = Signal(str, QImage)
+
+
+class ResultsModel(QAbstractListModel):
+    def __init__(self, folder: Path):
+        super().__init__()
+        self.folder = folder
+        self.all: list[Item] = []
+        self.rows: list[Item] = []
+        self.filter = "all"
+        self._cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self._pending: set[str] = set()
+        self._sink = ThumbSink()
+        self._sink.loaded.connect(self._on_loaded)
+        self._pool = QThreadPool.globalInstance()
+
+    def set_items(self, items: list[Item]) -> None:
+        self.beginResetModel()
+        self.all = items
+        self._apply()
+        self.endResetModel()
+
+    def set_filter(self, f: str) -> None:
+        self.beginResetModel()
+        self.filter = f
+        self._apply()
+        self.endResetModel()
+
+    def _apply(self) -> None:
+        self.rows = self.all if self.filter == "all" else [i for i in self.all if i.verdict == self.filter]
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        it = self.rows[index.row()]
+        if role == Qt.UserRole:
+            return it
+        if role == Qt.DisplayRole:
+            return it.name
+        if role == Qt.DecorationRole:
+            return self.pixmap(it.path)
+        return None
+
+    def pixmap(self, path: str) -> QPixmap | None:
+        if path in self._cache:
+            self._cache.move_to_end(path)
+            return self._cache[path]
+        if path not in self._pending:
+            f = thumb_path(self.folder, path)
+            if f.exists():
+                self._pending.add(path)
+                self._pool.start(ThumbLoader(path, f, self._sink))
+        return None
+
+    def _on_loaded(self, key: str, img: QImage) -> None:
+        self._pending.discard(key)
+        if img.isNull():
+            return
+        self._cache[key] = QPixmap.fromImage(img)
+        while len(self._cache) > 800:
+            self._cache.popitem(last=False)
+        for r, it in enumerate(self.rows):
+            if it.path == key:
+                ix = self.index(r)
+                self.dataChanged.emit(ix, ix, [Qt.DecorationRole])
+                break
+
+    def refresh(self, item: Item) -> None:
+        for r, it in enumerate(self.rows):
+            if it is item:
+                ix = self.index(r)
+                self.dataChanged.emit(ix, ix)
+                return
+
+
+class TileDelegate(QStyledItemDelegate):
+    W, H = 220, 206
+
+    def sizeHint(self, option, index):
+        return QSize(self.W, self.H)
+
+    def paint(self, p: QPainter, option, index):
+        it: Item = index.data(Qt.UserRole)
+        r = option.rect.adjusted(6, 6, -6, -6)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        path = QPainterPath()
+        path.addRoundedRect(r, 10, 10)
+        p.fillPath(path, QColor(theme.CARD))
+        if selected:
+            p.setPen(QColor(theme.ACCENT))
+            p.drawPath(path)
+        img_r = QRect(r.x() + 8, r.y() + 8, r.width() - 16, r.height() - 62)
+        pm: QPixmap | None = index.data(Qt.DecorationRole)
+        if pm is not None:
+            scaled = pm.scaled(img_r.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            x = img_r.x() + (img_r.width() - scaled.width()) // 2
+            y = img_r.y() + (img_r.height() - scaled.height()) // 2
+            p.drawPixmap(x, y, scaled)
+        else:
+            p.fillRect(img_r, QColor(theme.PANEL))
+            if it.verdict == "error":
+                p.setPen(QColor(theme.MUTED))
+                p.drawText(img_r, Qt.AlignCenter, "Can't read this file")
+        # verdict pill
+        col = QColor(theme.VERDICT_COLOR.get(it.verdict, theme.ERROR))
+        pill = QRect(r.x() + 8, r.bottom() - 48, 76, 22)
+        pp = QPainterPath()
+        pp.addRoundedRect(pill, 11, 11)
+        p.fillPath(pp, col)
+        p.setPen(QColor("#0B0C10"))
+        f = QFont(p.font())
+        f.setBold(True)
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        p.drawText(pill, Qt.AlignCenter, theme.VERDICT_LABEL.get(it.verdict, it.verdict))
+        # name and burst badge
+        p.setPen(QColor(theme.MUTED))
+        f.setBold(False)
+        p.setFont(f)
+        name_r = QRect(pill.right() + 8, pill.y(), r.right() - pill.right() - 12, 22)
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(name_r, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(it.name, Qt.ElideMiddle, name_r.width()))
+        if it.group_size > 1:
+            sub_r = QRect(r.x() + 10, pill.bottom() + 2, r.width() - 20, 20)
+            if it.best:
+                p.setPen(QColor(theme.ACCENT_HOVER))
+                p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Best of {it.group_size} similar")
+            else:
+                p.setPen(QColor(theme.MUTED))
+                p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"One of {it.group_size} similar")
+        p.restore()
+
+
+# ----------------------------------------------------------------- pages
+
+
+def _label(text: str, obj: str | None = None, wrap: bool = False) -> QLabel:
+    l = QLabel(text)
+    if obj:
+        l.setObjectName(obj)
+    l.setWordWrap(wrap)
+    return l
+
+
+class DropZone(QFrame):
+    folder_chosen = Signal(Path)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("drop")
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(170)
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignCenter)
+        self.title = _label("Drop a shoot folder here", "h2")
+        self.title.setAlignment(Qt.AlignCenter)
+        self.sub = _label("RAW (CR3, NEF, ARW, RAF, ORF, RW2, DNG…) and JPEG", "muted")
+        self.sub.setAlignment(Qt.AlignCenter)
+        btn = QPushButton("Choose folder…")
+        btn.clicked.connect(self._browse)
+        lay.addWidget(self.title)
+        lay.addWidget(self.sub)
+        lay.addSpacing(8)
+        lay.addWidget(btn, alignment=Qt.AlignCenter)
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Choose the shoot folder")
+        if d:
+            self.folder_chosen.emit(Path(d))
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            self.setProperty("hover", True)
+            self.style().polish(self)
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.setProperty("hover", False)
+        self.style().polish(self)
+
+    def dropEvent(self, e):
+        self.setProperty("hover", False)
+        self.style().polish(self)
+        for url in e.mimeData().urls():
+            p = Path(url.toLocalFile())
+            if p.is_file():
+                p = p.parent
+            if p.is_dir():
+                self.folder_chosen.emit(p)
+                return
+
+
+class HomePage(QWidget):
+    start = Signal(Path, str, str, bool)
+
+    def __init__(self, settings: QSettings):
+        super().__init__()
+        self.setObjectName("page")
+        self.settings = settings
+        self.folder: Path | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(60, 40, 60, 40)
+        outer.setSpacing(18)
+        title = _label(APP_NAME, "title")
+        tag = _label("Finds blurry, shaky, closed-eye and duplicate photos, and picks the best of every burst. "
+                     "Fully offline: your photos never leave this PC.", "muted", wrap=True)
+        outer.addWidget(title)
+        outer.addWidget(tag)
+
+        self.drop = DropZone()
+        self.drop.folder_chosen.connect(self.set_folder)
+        outer.addWidget(self.drop)
+
+        card = QFrame()
+        card.setObjectName("card")
+        grid = QVBoxLayout(card)
+        grid.setContentsMargins(22, 18, 22, 18)
+        grid.setSpacing(14)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(_label("Type of shoot"))
+        self.shoot = QComboBox()
+        for key, p in PRESETS.items():
+            self.shoot.addItem(p.label, key)
+        last = settings.value("shoot", "wedding")
+        self.shoot.setCurrentIndex(max(0, self.shoot.findData(last)))
+        row1.addStretch()
+        row1.addWidget(self.shoot)
+        grid.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(_label("How strict"))
+        row2.addStretch()
+        self.strict_group = QButtonGroup(self)
+        seg = QHBoxLayout()
+        seg.setSpacing(0)
+        for i, (key, text) in enumerate([("gentle", "Gentle"), ("normal", "Normal"), ("strict", "Strict")]):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setProperty("seg", True)
+            b.setProperty("key", key)
+            self.strict_group.addButton(b, i)
+            seg.addWidget(b)
+        last_s = settings.value("strictness", "normal")
+        for b in self.strict_group.buttons():
+            b.setChecked(b.property("key") == last_s)
+        row2.addLayout(seg)
+        grid.addLayout(row2)
+
+        self.recursive = QCheckBox("Include sub-folders")
+        self.recursive.setChecked(settings.value("recursive", "false") == "true")
+        grid.addWidget(self.recursive)
+        outer.addWidget(card)
+
+        bottom = QHBoxLayout()
+        self.chosen = _label("No folder chosen yet", "muted")
+        self.go = QPushButton("Start culling")
+        self.go.setObjectName("primary")
+        self.go.setEnabled(False)
+        self.go.clicked.connect(self._go)
+        bottom.addWidget(self.chosen, 1)
+        bottom.addWidget(self.go)
+        outer.addLayout(bottom)
+        outer.addStretch()
+        foot = _label(f"Version {__version__}  ·  Nothing is ever deleted. Your RAW files are never changed.", "muted")
+        outer.addWidget(foot)
+
+    def set_folder(self, folder: Path) -> None:
+        self.folder = folder
+        n = len(find_images(folder, self.recursive.isChecked()))
+        self.chosen.setText(f"{folder}   ·   {n:,} photos found")
+        self.go.setEnabled(n > 0)
+        if n == 0:
+            self.chosen.setText(f"{folder}   ·   no photos found in this folder")
+
+    def _go(self):
+        if not self.folder:
+            return
+        strict = self.strict_group.checkedButton().property("key") if self.strict_group.checkedButton() else "normal"
+        shoot = self.shoot.currentData()
+        self.settings.setValue("shoot", shoot)
+        self.settings.setValue("strictness", strict)
+        self.settings.setValue("recursive", "true" if self.recursive.isChecked() else "false")
+        self.start.emit(self.folder, shoot, strict, self.recursive.isChecked())
+
+
+class ScanPage(QWidget):
+    cancel = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("page")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(80, 80, 80, 80)
+        lay.addStretch()
+        self.title = _label("Analysing photos…", "h2")
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.info = _label("", "muted")
+        self.hint = _label("You can stop at any time. Progress is saved, and the next run continues where it left off.",
+                           "muted", wrap=True)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.clicked.connect(self._stop)
+        lay.addWidget(self.title)
+        lay.addSpacing(10)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.info)
+        lay.addSpacing(20)
+        lay.addWidget(self.hint)
+        lay.addWidget(self.stop_btn, alignment=Qt.AlignLeft)
+        lay.addStretch()
+        self._t0 = time.monotonic()
+        self._first: int | None = None
+
+    def begin(self, folder: Path):
+        self.title.setText(f"Analysing {folder.name}…")
+        self.bar.setRange(0, 0)
+        self.info.setText("Getting ready…")
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.setText("Stop")
+        self._t0, self._first = time.monotonic(), None
+
+    def update(self, done: int, total: int):
+        self.bar.setRange(0, max(total, 1))
+        self.bar.setValue(done)
+        if self._first is None:
+            self._first, self._t0 = done, time.monotonic()
+            self.info.setText(f"{done:,} of {total:,} photos")
+            return
+        rate = (done - self._first) / max(time.monotonic() - self._t0, 1e-3)
+        left = (total - done) / rate if rate > 0 else 0
+        eta = f"about {int(left // 60)} min {int(left % 60)} s left" if left >= 60 else f"about {int(left)} s left"
+        self.info.setText(f"{done:,} of {total:,} photos   ·   {eta}")
+
+    def _stop(self):
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("Stopping…")
+        self.cancel.emit()
+
+
+class DetailPanel(QFrame):
+    decide = Signal(str)
+    jump = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("card")
+        self.setMinimumWidth(380)
+        self.setMaximumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumHeight(300)
+        self.preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.name = _label("", "h2")
+        self.verdict = QLabel()
+        self.reasons = _label("", None, wrap=True)
+        self.reasons.setTextFormat(Qt.RichText)
+        lay.addWidget(self.preview, 1)
+        lay.addWidget(self.name)
+        lay.addWidget(self.verdict)
+        lay.addWidget(self.reasons)
+        btns = QHBoxLayout()
+        for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"), (REJECT, "Reject  (X)", "reject")]:
+            b = QPushButton(text)
+            b.setObjectName(obj)
+            b.clicked.connect(lambda _=False, k=key: self.decide.emit(k))
+            btns.addWidget(b)
+        lay.addLayout(btns)
+        self.hint = _label("Arrow keys to move  ·  P / R / X to decide", "muted")
+        lay.addWidget(self.hint)
+
+    def show_item(self, it: "Item | None", pm: QPixmap | None, overridden: bool):
+        if it is None:
+            self.name.setText("")
+            self.verdict.setText("")
+            self.reasons.setText("")
+            self.preview.clear()
+            return
+        self.name.setText(it.name)
+        col = theme.VERDICT_COLOR.get(it.verdict, theme.ERROR)
+        label = theme.VERDICT_LABEL.get(it.verdict, it.verdict)
+        extra = "  (your choice)" if overridden else ""
+        self.verdict.setText(f'<span style="color:{col}; font-weight:600; font-size:12pt">{label}</span>'
+                             f'<span style="color:{theme.MUTED}">{extra}</span>')
+        if it.error:
+            self.reasons.setText(f'<span style="color:{theme.MUTED}">Could not read this file: {it.error}</span>')
+        elif it.reasons:
+            self.reasons.setText("<br>".join(f"• {r}" for r in it.reasons))
+        else:
+            self.reasons.setText(f'<span style="color:{theme.MUTED}">Sharp, eyes open, well exposed.</span>')
+        if pm is not None:
+            self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.preview.setText("Preview loading…")
+
+
+class ResultsPage(QWidget):
+    back = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("page")
+        self.result: ScanResult | None = None
+        self.overrides: dict[str, str] = {}
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 14, 20, 14)
+        top = QHBoxLayout()
+        back = QPushButton("← New shoot")
+        back.clicked.connect(self.back.emit)
+        self.heading = _label("", "h2")
+        top.addWidget(back)
+        top.addSpacing(10)
+        top.addWidget(self.heading, 1)
+        self.save_xmp = QPushButton("Save ratings for Lightroom")
+        self.save_xmp.setObjectName("primary")
+        self.save_xmp.setToolTip("Writes star ratings and colour labels to .xmp files next to your photos.\n"
+                                 "Lightroom, Capture One, Bridge and darktable read them. Your RAW files are not changed.")
+        self.save_xmp.clicked.connect(self._save_xmp)
+        self.move_btn = QPushButton("Sort into folders")
+        self.move_btn.setToolTip("Moves photos into 1_Keep, 2_Review and 3_Reject. Nothing is deleted, and it can be undone.")
+        self.move_btn.clicked.connect(self._move)
+        top.addWidget(self.move_btn)
+        top.addWidget(self.save_xmp)
+        lay.addLayout(top)
+
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(False)
+        self._tab_keys = ["all", KEEP, REVIEW, REJECT]
+        for _ in self._tab_keys:
+            self.tabs.addTab("")
+        self.tabs.currentChanged.connect(lambda i: self._set_filter(self._tab_keys[i]))
+        lay.addWidget(self.tabs)
+
+        body = QHBoxLayout()
+        self.view = QListView()
+        self.view.setViewMode(QListView.IconMode)
+        self.view.setResizeMode(QListView.Adjust)
+        self.view.setMovement(QListView.Static)
+        self.view.setUniformItemSizes(True)
+        self.view.setSpacing(2)
+        self.view.setItemDelegate(TileDelegate())
+        self.view.setSelectionMode(QListView.SingleSelection)
+        body.addWidget(self.view, 1)
+        self.detail = DetailPanel()
+        self.detail.decide.connect(self._decide)
+        body.addWidget(self.detail)
+        lay.addLayout(body, 1)
+
+        for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("X", REJECT), ("3", REJECT)]:
+            a = QAction(self)
+            a.setShortcut(QKeySequence(key))
+            a.triggered.connect(lambda _=False, v=verdict: self._decide(v))
+            self.addAction(a)
+        self.model: ResultsModel | None = None
+
+    def load(self, res: ScanResult):
+        self.result = res
+        self.overrides = overrides.load(res.folder)
+        self.model = ResultsModel(res.folder)
+        items = []
+        for path, v in res.verdicts.items():
+            verdict = self.overrides.get(path, v.verdict)
+            items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group))
+        for path, err in res.errors.items():
+            items.append(Item(path, Path(path).name, "error", [], error=err))
+        items.sort(key=lambda i: i.name.lower())
+        self.model.set_items(items)
+        self.model._sink.loaded.connect(lambda k, _i: self._maybe_refresh_detail(k))
+        self.view.setModel(self.model)
+        self.view.selectionModel().currentChanged.connect(lambda cur, _prev: self._show(cur))
+        self.heading.setText(res.folder.name + ("" if res.complete else "   (stopped early: run again to finish)"))
+        self._update_counts()
+        self.tabs.setCurrentIndex(0)
+        if items:
+            self.view.setCurrentIndex(self.model.index(0))
+        self.view.setFocus()
+
+    def _update_counts(self):
+        items = self.model.all
+        c = {k: sum(1 for i in items if i.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+        self.tabs.setTabText(0, f"All  {len(items):,}")
+        self.tabs.setTabText(1, f"Keep  {c[KEEP]:,}")
+        self.tabs.setTabText(2, f"Review  {c[REVIEW]:,}")
+        self.tabs.setTabText(3, f"Reject  {c[REJECT]:,}")
+
+    def _set_filter(self, key: str):
+        if self.model:
+            self.model.set_filter(key)
+            if self.model.rowCount():
+                self.view.setCurrentIndex(self.model.index(0))
+            else:
+                self.detail.show_item(None, None, False)
+
+    def _current(self) -> Item | None:
+        ix = self.view.currentIndex()
+        return ix.data(Qt.UserRole) if ix.isValid() else None
+
+    def _show(self, ix):
+        it = ix.data(Qt.UserRole) if ix.isValid() else None
+        pm = self.model.pixmap(it.path) if it else None
+        self.detail.show_item(it, pm, bool(it and it.path in self.overrides))
+
+    def _maybe_refresh_detail(self, key: str):
+        it = self._current()
+        if it and it.path == key:
+            self._show(self.view.currentIndex())
+
+    def _decide(self, verdict: str):
+        it = self._current()
+        if not it or it.error or not self.result:
+            return
+        auto = self.result.verdicts[it.path].verdict
+        if verdict == auto:
+            self.overrides.pop(it.path, None)
+        else:
+            self.overrides[it.path] = verdict
+        overrides.save(self.result.folder, self.overrides)
+        it.verdict = verdict
+        row = self.view.currentIndex().row()
+        if self.model.filter != "all":
+            self.model.set_filter(self.model.filter)
+            row = min(row, self.model.rowCount() - 1)
+        else:
+            self.model.refresh(it)
+            row = min(row + 1, self.model.rowCount() - 1)
+        self._update_counts()
+        if row >= 0:
+            self.view.setCurrentIndex(self.model.index(row))
+        self._show(self.view.currentIndex())
+
+    def _save_xmp(self):
+        if not self.result:
+            return
+        try:
+            n = apply_xmp(self.result, "both", self.overrides)
+            QMessageBox.information(self, APP_NAME, f"Saved ratings for {n:,} photos.\n\n"
+                                    "In Lightroom: select the photos, then Metadata › Read Metadata from Files.")
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not write the rating files:\n{e}\n\n"
+                                "Check that the folder is not read-only (for example a memory card that is locked).")
+
+    def _move(self):
+        if not self.result:
+            return
+        if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review and 3_Reject folders?\n\n"
+                                "Nothing is deleted. You can move everything back from the same folder later.") != QMessageBox.Yes:
+            return
+        try:
+            apply_folders(self.result, self.overrides)
+            QMessageBox.information(self, APP_NAME, "Done. Your photos are now sorted into folders.")
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not move some files:\n{e}")
+
+
+# ----------------------------------------------------------------- window
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        icon = resource("icon.png")
+        if icon.exists():
+            self.setWindowIcon(QIcon(str(icon)))
+        self.resize(1360, 860)
+        self.settings = QSettings(ORG, APP_NAME)
+        self.stack = QStackedWidget()
+        self.home = HomePage(self.settings)
+        self.scan_page = ScanPage()
+        self.results = ResultsPage()
+        for w in (self.home, self.scan_page, self.results):
+            self.stack.addWidget(w)
+        self.setCentralWidget(self.stack)
+        self.home.start.connect(self.start_scan)
+        self.scan_page.cancel.connect(self._cancel)
+        self.results.back.connect(lambda: self.stack.setCurrentWidget(self.home))
+        self.thread: QThread | None = None
+        self.worker: ScanWorker | None = None
+
+    def start_scan(self, folder: Path, shoot: str, strictness: str, recursive: bool):
+        self.scan_page.begin(folder)
+        self.stack.setCurrentWidget(self.scan_page)
+        self.thread = QThread()
+        self.worker = ScanWorker(folder, shoot, strictness, recursive)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self.scan_page.update)
+        self.worker.finished.connect(self._done)
+        self.worker.failed.connect(self._failed)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.start()
+
+    def _cancel(self):
+        if self.worker:
+            self.worker.stop()
+
+    def _done(self, res: ScanResult):
+        self.results.load(res)
+        self.stack.setCurrentWidget(self.results)
+
+    def _failed(self, tb: str):
+        log = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "error.log"
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(tb, encoding="utf-8")
+        except OSError:
+            pass
+        QMessageBox.critical(self, APP_NAME, f"Something went wrong while analysing.\n\nDetails were saved to:\n{log}")
+        self.stack.setCurrentWidget(self.home)
+
+    def closeEvent(self, e):
+        if self.worker:
+            self.worker.stop()
+        if self.thread and self.thread.isRunning():
+            self.thread.quit()
+            self.thread.wait(5000)
+        super().closeEvent(e)
+
+
+def _excepthook(exc_type, exc, tb):
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    log = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "error.log"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+    sys.__stderr__ and sys.__stderr__.write(text)
+
+
+def selftest(folder: Path, out: Path) -> int:
+    """Headless check used by the installer build: scan a folder with two
+    worker processes (proves the frozen app can start workers) and write a
+    summary."""
+    import json
+
+    from ..models import verify_all
+
+    res = scan(folder, get_preset("wedding"), workers=2, thumbnails=True)
+    summary = {
+        "models": verify_all(),
+        "counts": res.counts(),
+        "errors": {Path(k).name: v for k, v in res.errors.items()},
+        "faces_errors": {Path(k).name: m.get("faces_error") for k, m in res.measurements.items() if m.get("faces_error")},
+        "embedding_errors": {Path(k).name: m.get("embedding_error") for k, m in res.measurements.items() if m.get("embedding_error")},
+        "providers": __import__("pickperfect.embeddings", fromlist=["providers"]).providers(),
+        "seconds": round(res.seconds, 2),
+    }
+    out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
+          and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0)
+    return 0 if ok else 1
+
+
+def main() -> int:
+    multiprocessing.freeze_support()
+    if len(sys.argv) >= 4 and sys.argv[1] == "--selftest":
+        return selftest(Path(sys.argv[2]), Path(sys.argv[3]))
+    sys.excepthook = _excepthook
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName(ORG)
+    app.setStyle("Fusion")
+    app.setStyleSheet(theme.STYLE)
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
+        w.home.set_folder(Path(sys.argv[1]))
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

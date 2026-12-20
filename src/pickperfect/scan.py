@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -68,10 +69,33 @@ class Cache:
         self.db.close()
 
 
-def measure_one(path: str) -> dict:
+THUMB_SIZE = 640
+
+
+def thumb_path(folder: Path, image: Path | str) -> Path:
+    import hashlib
+
+    return Path(folder) / WORK_DIR / "thumbs" / (hashlib.sha1(str(image).encode("utf-8")).hexdigest() + ".jpg")
+
+
+def _save_thumb(bgr, dest: Path) -> None:
+    import cv2
+
+    h, w = bgr.shape[:2]
+    s = THUMB_SIZE / max(h, w)
+    small = cv2.resize(bgr, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else bgr
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if ok:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(buf.tobytes())
+
+
+def measure_one(path: str, thumb: str | None = None) -> dict:
     """Runs in a worker process. Returns a plain dict so it pickles cheaply."""
     t0 = time.perf_counter()
     img = load_for_analysis(path)
+    if thumb:
+        _save_thumb(img.bgr, Path(thumb))
     t1 = time.perf_counter()
     res = checks.analyze(img.bgr).as_dict()
     t2 = time.perf_counter()
@@ -124,6 +148,11 @@ class ScanResult:
     verdicts: dict[str, Verdict]
     errors: dict[str, str]
     seconds: float
+    total: int = 0
+
+    @property
+    def complete(self) -> bool:
+        return len(self.measurements) + len(self.errors) >= self.total
 
     def counts(self) -> dict[str, int]:
         c = {KEEP: 0, REVIEW: 0, REJECT: 0}
@@ -138,7 +167,11 @@ def scan(
     recursive: bool = False,
     workers: int | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    thumbnails: bool = False,
 ) -> ScanResult:
+    """Analyse every photo in a folder. Results are cached as they arrive, so a
+    cancelled or crashed run continues where it stopped next time."""
     folder = Path(folder).resolve()
     t0 = time.perf_counter()
     files = find_images(folder, recursive)
@@ -148,6 +181,8 @@ def scan(
     todo = []
     for p in files:
         hit = cache.get(p)
+        if hit is not None and thumbnails and not thumb_path(folder, p).exists():
+            hit = None
         if hit is not None:
             measurements[str(p)] = hit
         else:
@@ -158,35 +193,68 @@ def scan(
 
     if todo:
         workers = workers or max(1, (os.cpu_count() or 2) - 1)
+        tp = (lambda p: str(thumb_path(folder, p))) if thumbnails else (lambda p: None)
+        retry: list[str] = []
         if workers == 1:
-            results = ((str(p), _safe(measure_one, str(p))) for p in todo)
-            for key, (data, err) in results:
+            for p in todo:
+                if cancel and cancel():
+                    break
+                key = str(p)
+                data, err = _safe(measure_one, key, tp(p))
                 done += 1
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
                     progress(done, len(files), key)
         else:
             with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as ex:
-                futs = {ex.submit(measure_one, str(p)): str(p) for p in todo}
+                futs = {ex.submit(measure_one, str(p), tp(p)): str(p) for p in todo}
                 for f in as_completed(futs):
+                    if cancel and cancel():
+                        for other in futs:
+                            other.cancel()
+                        break
                     key = futs[f]
                     try:
                         data, err = f.result(), None
+                    except BrokenProcessPool:
+                        # A file crashed a worker (rare, inside LibRaw). Every
+                        # pending job fails with it; retry them one by one below.
+                        retry.append(key)
+                        continue
                     except Exception as e:  # a broken file must not stop the shoot
                         data, err = None, f"{type(e).__name__}: {e}"
                     done += 1
                     _store(key, data, err, measurements, errors, cache)
                     if progress:
                         progress(done, len(files), key)
+            for key in retry:
+                if cancel and cancel():
+                    break
+                data, err = _isolated(key, tp(Path(key)))
+                done += 1
+                _store(key, data, err, measurements, errors, cache)
+                if progress:
+                    progress(done, len(files), key)
     cache.close()
 
     verdicts = decide_all(measurements, preset)
-    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0)
+    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
 
 
-def _safe(fn, arg):
+def _isolated(path: str, thumb: str | None):
+    """Measure one file in its own process so a crash only loses that file."""
     try:
-        return fn(arg), None
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as ex:
+            return ex.submit(measure_one, path, thumb).result(timeout=300), None
+    except BrokenProcessPool:
+        return None, "This file crashed the RAW reader; it may be damaged."
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _safe(fn, *args):
+    try:
+        return fn(*args), None
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
@@ -215,10 +283,17 @@ def write_report(result: ScanResult) -> Path:
     return out
 
 
-def apply_xmp(result: ScanResult, style: str = "lightroom") -> int:
+def final_verdict(result: ScanResult, path: str, overrides: dict[str, str] | None = None) -> str:
+    if overrides and path in overrides:
+        return overrides[path]
+    return result.verdicts[path].verdict
+
+
+def apply_xmp(result: ScanResult, style: str = "lightroom", overrides: dict[str, str] | None = None) -> int:
     n = 0
-    for path, v in result.verdicts.items():
-        xmp.write_rating(Path(path), RATING[v.verdict], LABEL[v.verdict], style)
+    for path in result.verdicts:
+        v = final_verdict(result, path, overrides)
+        xmp.write_rating(Path(path), RATING[v], LABEL[v], style)
         n += 1
     return n
 
@@ -233,16 +308,16 @@ def _companions(p: Path) -> list[Path]:
     return out
 
 
-def apply_folders(result: ScanResult) -> Path:
+def apply_folders(result: ScanResult, overrides: dict[str, str] | None = None) -> Path:
     """Move photos into 1_Keep / 2_Review / 3_Reject. Nothing is deleted.
 
     Every move is logged so `undo` can put everything back.
     """
     log = result.folder / WORK_DIR / "moves.json"
     moves: list[list[str]] = json.loads(log.read_text()) if log.exists() else []
-    for path, v in sorted(result.verdicts.items()):
+    for path in sorted(result.verdicts):
         src = Path(path)
-        dest_dir = src.parent / FOLDER_NAMES[v.verdict]
+        dest_dir = src.parent / FOLDER_NAMES[final_verdict(result, path, overrides)]
         dest_dir.mkdir(exist_ok=True)
         for f in [src] + _companions(src):
             dest = dest_dir / f.name

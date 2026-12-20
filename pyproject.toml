@@ -18,6 +18,7 @@ dependencies = [
   "mediapipe>=0.10.14",
   "onnxruntime-directml>=1.18; sys_platform == 'win32'",
   "onnxruntime>=1.18; sys_platform != 'win32'",
+  "PySide6-Essentials>=6.7",
 ]
 
 [project.optional-dependencies]
@@ -27,8 +28,14 @@ dev = ["pytest>=8"]
 [project.scripts]
 pickperfect = "pickperfect.cli:main"
 
+[project.gui-scripts]
+pickperfect-app = "pickperfect.app.main:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"pickperfect.app" = ["assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
