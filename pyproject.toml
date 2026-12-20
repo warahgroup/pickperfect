@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pickperfect"
+version = "0.1.0"
+description = "Offline photo culling for Windows: finds blurry, shaky, badly exposed, duplicate and closed-eye photos"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "numpy>=1.26",
+  "opencv-python-headless>=4.9",
+  "rawpy>=0.21",
+  "pillow>=10",
+  "exifread>=3",
+]
+
+[project.optional-dependencies]
+heic = ["pillow-heif>=0.16"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+pickperfect = "pickperfect.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

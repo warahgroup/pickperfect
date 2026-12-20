@@ -1,0 +1,72 @@
+# PickPerfect
+
+A free, open-source, fully offline photo culling tool for Windows. It goes through a shoot of RAW
+files and sorts every photo into **Keep**, **Review** or **Reject**, with a plain-language reason.
+It never deletes anything.
+
+## Status
+
+| Phase | What | State |
+|---|---|---|
+| 1 | Read RAW previews, blur / shake / focus / exposure checks, ratings to XMP, folders mode with undo | **done (command line)** |
+| 2 | Faces, closed eyes, eye focus | next |
+| 3 | Duplicates and bursts, best-of-group pick | planned |
+| 4 | Windows app window and first-run settings | planned |
+| 5 | Optional "learn my style" | planned |
+| 6 | Windows installer (.exe) | planned |
+
+## How it stays fast with 30 MB+ RAW files
+
+Every camera RAW file contains a full-size JPEG preview. PickPerfect reads only that preview,
+never the full RAW, and analyses it at 2048 px on the long side. Results are cached in
+`<shoot>\.pickperfect\cache.db` and saved every 25 photos, so a run of 10,000+ photos can be stopped
+and resumed, and a second run on the same folder is instant.
+
+Supported: Canon CR2/CR3/CRW, Nikon NEF/NRW, Sony ARW/SRF/SR2, Fujifilm RAF, Olympus/OM ORF,
+Panasonic RW2, Pentax PEF, DNG, Leica RWL, Samsung SRW, Sigma X3F, Hasselblad 3FR/FFF,
+Phase One IIQ and more (anything LibRaw reads), plus JPEG, TIFF, PNG, HEIC (`pip install .[heic]`).
+In RAW+JPEG shoots only the RAW is judged; the JPEG moves with it.
+
+## What it checks (phase 1)
+
+- **Focus / blur**: the frame is split into tiles and only the sharpest 10% are judged, so a
+  blurry background (bokeh) does not count against a sharp subject. Sensor noise is estimated
+  and removed from the measure, so a noisy high-ISO frame that missed focus does not look sharp.
+- **Camera shake / motion blur**: shake smears edges in one direction; PickPerfect measures that
+  and names the reason "motion blur / camera shake" instead of "out of focus".
+- **Compared with the rest of the shoot**: a photo much softer than its siblings is flagged even
+  if it would pass on its own.
+- **Exposure**: blown highlights and very dark frames go to Review (RAW can often rescue them).
+
+## Use (phase 1, command line)
+
+```
+pip install .
+pickperfect scan "D:\Shoots\2026-12-20 Wedding" --shoot wedding
+```
+
+Options:
+
+- `--shoot` wedding | event | sports | wildlife | landscape | general
+- `--strictness` gentle | normal | strict
+- `--output xmp` (default): writes star rating + colour label sidecars that Lightroom,
+  Capture One, Bridge, darktable and digiKam read. Keep = 3 stars Green, Review = 2 stars Yellow,
+  Reject = Rejected flag Red. Existing sidecars keep all your edits; only rating and label change.
+- `--output folders`: moves photos (with their sidecars and JPEG twins) into `1_Keep`,
+  `2_Review`, `3_Reject`. `pickperfect undo <folder>` puts everything back.
+- `--output report`: only writes `.pickperfect\report.csv`.
+- `--xmp-style darktable|both`, `--recursive`, `--workers N`
+
+## Tests
+
+```
+pip install .[dev]
+pytest
+# optional, with a real RAW file:
+set PICKPERFECT_SAMPLE_RAW=C:\path\to\photo.NEF
+pytest
+```
+
+## Licence
+
+MIT.
