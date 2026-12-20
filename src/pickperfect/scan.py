@@ -282,7 +282,7 @@ def friendly_error(err: str) -> str:
     """Plain words for the photographer; the technical text stays in the report."""
     e = err.lower()
     if "libraw" in e and ("unsupported" in e or "file format" in e):
-        return "This RAW format is not supported yet."
+        return "This file could not be opened: it may be damaged, or made by a camera that is not supported yet."
     if "libraw" in e or "input/output" in e or "data error" in e or "truncat" in e or "cannot identify" in e:
         return "The file is damaged or incomplete (for example an interrupted copy from the card)."
     if "permission" in e or "access is denied" in e:

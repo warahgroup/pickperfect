@@ -143,3 +143,26 @@ def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> Non
                 out[p].worsen(REVIEW, f"almost as good as {name(g.best)}: you choose")
             else:
                 out[p].worsen(REJECT, f"weaker duplicate of {name(g.best)}")
+
+
+def cull_to_target(verdicts: dict[str, Verdict], target: int, manual: dict[str, str] | None = None) -> dict[str, str]:
+    """"Keep only the best N": returns new verdicts for photos that change.
+
+    Your own decisions are never changed and count toward N. Rejects stay
+    rejected. The rest are ranked by score (best-of-burst first, then the
+    frame score, then your style), the top ones are kept and the other keeps
+    move to Review, so nothing good is thrown away.
+    """
+    manual = manual or {}
+    fixed_keeps = sum(1 for v in manual.values() if v == KEEP)
+    slots = max(target - fixed_keeps, 0)
+    pool = [p for p, v in verdicts.items() if p not in manual and v.verdict != REJECT]
+    pool.sort(key=lambda p: (verdicts[p].best_in_group, verdicts[p].verdict == KEEP,
+                             verdicts[p].score + (verdicts[p].taste or 0.0)), reverse=True)
+    chosen = set(pool[:slots])
+    changes: dict[str, str] = {}
+    for p in pool:
+        new = KEEP if p in chosen else (REVIEW if verdicts[p].verdict == KEEP else verdicts[p].verdict)
+        if new != verdicts[p].verdict:
+            changes[p] = new
+    return changes

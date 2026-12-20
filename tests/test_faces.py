@@ -79,3 +79,15 @@ def test_retinaface_finds_small_faces_in_a_group():
         y, x = 100 + (i // 6) * 500, 100 + (i % 6) * 320
         canvas[y:y + 90, x:x + 90] = face
     assert len(detect_faces_retina(canvas)) == 12
+
+
+def test_cull_to_target_keeps_best_and_respects_manual():
+    from pickperfect.decide import Verdict, cull_to_target
+
+    vs = {f"p{i}": Verdict(KEEP, score=3.0 + i / 10) for i in range(10)}
+    vs["bad"] = Verdict(REJECT, score=9.0)
+    ch = cull_to_target(vs, 4, manual={"p0": KEEP})
+    final = {p: ch.get(p, v.verdict) for p, v in vs.items()}
+    assert sum(1 for p, v in final.items() if v == KEEP and p != "p0") == 3
+    assert final["p9"] == KEEP and final["p8"] == KEEP and final["p7"] == KEEP
+    assert final["p1"] == REVIEW and final["bad"] == REJECT and "p0" not in ch

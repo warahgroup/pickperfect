@@ -663,7 +663,7 @@ class DetailPanel(QFrame):
         if pm is not None:
             self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
-            self.preview.setText("Preview loading…")
+            self.preview.setText("No preview" if it.error else "Preview loading…")
 
 
 class ResultsPage(QWidget):
@@ -674,6 +674,7 @@ class ResultsPage(QWidget):
         self.setObjectName("page")
         self.result: ScanResult | None = None
         self.overrides: dict[str, str] = {}
+        self.target: dict[str, str] = {}   # from "Keep best N"; not learned from
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 14, 20, 14)
@@ -692,6 +693,10 @@ class ResultsPage(QWidget):
         self.move_btn = QPushButton("Sort into folders")
         self.move_btn.setToolTip("Moves photos into 1_Keep, 2_Review and 3_Reject. Nothing is deleted, and it can be undone.")
         self.move_btn.clicked.connect(self._move)
+        self.target_btn = QPushButton("Keep best…")
+        self.target_btn.setToolTip("Keep only the best N photos. Your own choices stay; the other good ones move to Review.")
+        self.target_btn.clicked.connect(self._target)
+        top.addWidget(self.target_btn)
         self.gallery_btn = QPushButton("Make client gallery")
         self.gallery_btn.setToolTip("Creates an offline gallery of your Keep photos that opens in any browser,\n"
                                     "with favourites your client can send back. No internet or server needed.")
@@ -734,6 +739,7 @@ class ResultsPage(QWidget):
     def load(self, res: ScanResult):
         self.result = res
         self.overrides = overrides.load(res.folder)
+        self.target = {}
         self.model = ResultsModel(res.folder)
         items = []
         for path, v in res.verdicts.items():
@@ -824,11 +830,34 @@ class ResultsPage(QWidget):
             traceback.print_exc()
         self._learned_dirty = False
 
+    def effective(self) -> dict[str, str]:
+        return {**self.target, **self.overrides}
+
+    def _target(self):
+        if not self.result:
+            return
+        from ..decide import cull_to_target
+
+        current = sum(1 for i in self.model.all if i.verdict == KEEP)
+        n, ok = QInputDialog.getInt(self, APP_NAME, f"How many photos should be kept?\n(Now: {current:,} in Keep)",
+                                    min(current, 500) or 1, 1, max(len(self.model.all), 1))
+        if not ok:
+            return
+        self.target = cull_to_target(self.result.verdicts, n, self.overrides)
+        eff = self.effective()
+        for it in self.model.all:
+            if not it.error:
+                it.verdict = eff.get(it.path, self.result.verdicts[it.path].verdict)
+        self.model.set_filter(self.model.filter)
+        self._update_counts()
+        if self.model.rowCount():
+            self.view.setCurrentIndex(self.model.index(0))
+
     def _save_xmp(self):
         if not self.result:
             return
         try:
-            n = apply_xmp(self.result, "both", self.overrides)
+            n = apply_xmp(self.result, "both", self.effective())
             QMessageBox.information(self, APP_NAME, f"Saved ratings for {n:,} photos.\n\n"
                                     "In Lightroom: select the photos, then Metadata › Read Metadata from Files.")
         except OSError as e:
@@ -838,7 +867,7 @@ class ResultsPage(QWidget):
     def _gallery(self):
         if not self.result:
             return
-        keeps = [Path(p) for p in sorted(self.result.verdicts) if final_verdict(self.result, p, self.overrides) == KEEP]
+        keeps = [Path(p) for p in sorted(self.result.verdicts) if final_verdict(self.result, p, self.effective()) == KEEP]
         if not keeps:
             QMessageBox.information(self, APP_NAME, "There are no Keep photos to put in a gallery yet.")
             return
@@ -886,7 +915,7 @@ class ResultsPage(QWidget):
                                 "Nothing is deleted. You can move everything back from the same folder later.") != QMessageBox.Yes:
             return
         try:
-            apply_folders(self.result, self.overrides)
+            apply_folders(self.result, self.effective())
             QMessageBox.information(self, APP_NAME, "Done. Your photos are now sorted into folders.")
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Could not move some files:\n{e}")
