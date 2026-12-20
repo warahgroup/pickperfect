@@ -37,6 +37,12 @@ MODELS: dict[str, ModelFile] = {
             "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
             "Apache 2.0 (Google MediaPipe)",
         ),
+        ModelFile(
+            "dinov2_small.onnx",
+            "https://huggingface.co/onnx-community/dinov2-small/resolve/8b1f705a3a7f6f062f6bdd21986c1583d3ef105d/onnx/model.onnx",
+            "f22797eabf810a75e41de68d378541ebea372122b25c4ce3ef25ff618250c20a",
+            "Apache 2.0 (Meta DINOv2, ONNX export by onnx-community)",
+        ),
     ]
 }
 

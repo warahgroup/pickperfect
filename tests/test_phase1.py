@@ -47,16 +47,26 @@ def add_noise(img: np.ndarray, sigma: float, seed: int = 1) -> np.ndarray:
     return np.clip(img.astype(np.float32) + rng.normal(0, sigma, img.shape), 0, 255).astype(np.uint8)
 
 
+def save_jpg(path: Path, bgr: np.ndarray, minute: int) -> None:
+    """JPEG with an EXIF capture time, like a camera writes. Frames a minute
+    apart are separate moments, so burst grouping leaves them alone."""
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = f"2026:12:20 10:{minute:02d}:00"
+    Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).save(path, quality=92, exif=exif.tobytes())
+
+
 @pytest.fixture
 def shoot(tmp_path: Path) -> Path:
     for i in range(6):
-        cv2.imwrite(str(tmp_path / f"sharp_{i}.jpg"), scene(i), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        save_jpg(tmp_path / f"sharp_{i}.jpg", scene(i), i)
     base = scene(10)
-    cv2.imwrite(str(tmp_path / "focus_miss.jpg"), cv2.GaussianBlur(base, (0, 0), 3))
-    cv2.imwrite(str(tmp_path / "shake.jpg"), motion(base))
-    cv2.imwrite(str(tmp_path / "noisy_blur.jpg"), add_noise(cv2.GaussianBlur(base, (0, 0), 3), 8))
-    cv2.imwrite(str(tmp_path / "noisy_sharp.jpg"), add_noise(scene(11), 8))
-    cv2.imwrite(str(tmp_path / "overexposed.jpg"), cv2.convertScaleAbs(scene(12), alpha=1.8, beta=90))
+    save_jpg(tmp_path / "focus_miss.jpg", cv2.GaussianBlur(base, (0, 0), 3), 10)
+    save_jpg(tmp_path / "shake.jpg", motion(base), 11)
+    save_jpg(tmp_path / "noisy_blur.jpg", add_noise(cv2.GaussianBlur(base, (0, 0), 3), 8), 12)
+    save_jpg(tmp_path / "noisy_sharp.jpg", add_noise(scene(11), 8), 13)
+    save_jpg(tmp_path / "overexposed.jpg", cv2.convertScaleAbs(scene(12), alpha=1.8, beta=90), 14)
     return tmp_path
 
 

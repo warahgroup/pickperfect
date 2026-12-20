@@ -19,6 +19,10 @@ LABEL = {KEEP: "Green", REVIEW: "Yellow", REJECT: "Red"}
 class Verdict:
     verdict: str
     reasons: list[str] = field(default_factory=list)
+    group: int | None = None       # burst / duplicate group number
+    group_size: int = 1
+    best_in_group: bool = False
+    score: float = 0.0
 
     def worsen(self, to: str, reason: str) -> None:
         if _ORDER[to] > _ORDER[self.verdict]:
@@ -36,8 +40,8 @@ def _blur_kind(m: dict) -> str:
 
 MAIN_FACE_MIN_WIDTH = 0.04   # face at least 4% of the frame width
 MAIN_FACE_MIN_REL = 0.30     # and at least 30% of the largest face's area
-FACE_ABS_REJECT = 0.16
-FACE_ABS_REVIEW = 0.24
+FACE_ABS_REJECT = 0.10
+FACE_ABS_REVIEW = 0.15
 
 
 def _main_faces(m: dict) -> list[tuple[int, dict]]:
@@ -101,4 +105,29 @@ def decide_all(measurements: dict[str, dict], preset: Preset) -> dict[str, Verdi
         if preset.judge_faces:
             _faces_verdict(v, m, preset, face_median)
         out[path] = v
+    _apply_groups(out, measurements)
     return out
+
+
+def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> None:
+    from .groups import CLOSE_CALL, find_groups, name, rank_group
+
+    for gi, members in enumerate(find_groups(measurements)):
+        tiers = {p: _ORDER[out[p].verdict] for p in members}
+        g = rank_group(members, measurements, tiers)
+        for p in members:
+            v = out[p]
+            v.group, v.group_size, v.score = gi, len(members), round(g.scores[p], 3)
+            v.best_in_group = p == g.best
+        if len(members) == 1:
+            continue
+        best_v = out[g.best]
+        best_v.reasons.append(f"best of {len(members)} similar photos")
+        for p in members:
+            if p == g.best or out[p].verdict == REJECT:
+                continue
+            gap = (g.scores[g.best] - g.scores[p]) / max(abs(g.scores[g.best]), 1e-6)
+            if gap <= CLOSE_CALL and out[p].verdict == best_v.verdict:
+                out[p].worsen(REVIEW, f"almost as good as {name(g.best)}: you choose")
+            else:
+                out[p].worsen(REJECT, f"weaker duplicate of {name(g.best)}")

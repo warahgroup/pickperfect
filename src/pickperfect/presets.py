@@ -35,12 +35,12 @@ class Preset:
 PRESETS: dict[str, Preset] = {
     p.key: p
     for p in [
-        Preset("wedding", "Wedding / portrait", 0.28, 0.42, 0.45, 0.65, 0.04, 22, True, False),
-        Preset("event", "Event / party", 0.26, 0.40, 0.42, 0.62, 0.05, 20, True, False),
-        Preset("sports", "Sports / action", 0.28, 0.42, 0.45, 0.65, 0.06, 22, False, False),
-        Preset("wildlife", "Wildlife / birds", 0.30, 0.45, 0.50, 0.70, 0.05, 20, False, False),
-        Preset("landscape", "Landscape / architecture", 0.30, 0.45, 0.50, 0.70, 0.03, 18, False, True, False),
-        Preset("general", "General", 0.27, 0.40, 0.45, 0.65, 0.05, 20, True, False),
+        Preset("wedding", "Wedding / portrait", 0.15, 0.24, 0.45, 0.65, 0.04, 22, True, False),
+        Preset("event", "Event / party", 0.14, 0.22, 0.42, 0.62, 0.05, 20, True, False),
+        Preset("sports", "Sports / action", 0.15, 0.24, 0.45, 0.65, 0.06, 22, False, False),
+        Preset("wildlife", "Wildlife / birds", 0.17, 0.26, 0.50, 0.70, 0.05, 20, False, False),
+        Preset("landscape", "Landscape / architecture", 0.17, 0.26, 0.50, 0.70, 0.03, 18, False, True, False),
+        Preset("general", "General", 0.15, 0.23, 0.45, 0.65, 0.05, 20, True, False),
     ]
 }
 

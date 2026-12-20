@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Offline photo culling for Windows: finds blurry, shaky, badly exposed, duplicate and closed-eye photos"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Proprietary" }
 dependencies = [
   "numpy>=1.26",
   "opencv-python-headless>=4.9",
@@ -16,6 +16,8 @@ dependencies = [
   "pillow>=10",
   "exifread>=3",
   "mediapipe>=0.10.14",
+  "onnxruntime-directml>=1.18; sys_platform == 'win32'",
+  "onnxruntime>=1.18; sys_platform != 'win32'",
 ]
 
 [project.optional-dependencies]

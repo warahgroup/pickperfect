@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import checks, faces, xmp
+from . import checks, embeddings, faces, xmp
 from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 4           # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 6           # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
@@ -82,6 +82,15 @@ def measure_one(path: str) -> dict:
         res["faces"] = []
         res["faces_error"] = f"{type(e).__name__}: {e}"
     res["faces_s"] = round(time.perf_counter() - t2, 3)
+    t3 = time.perf_counter()
+    res["phash"] = embeddings.phash(img.bgr)
+    try:
+        res["embedding"] = embeddings.pack(embeddings.embed(img.bgr))
+        res["embedding_error"] = None
+    except faces_errors() as e:
+        res["embedding"] = None
+        res["embedding_error"] = f"{type(e).__name__}: {e}"
+    res["embed_s"] = round(time.perf_counter() - t3, 3)
     res["preview_source"] = img.source
     res["capture_time"] = img.capture_time.isoformat() if img.capture_time else None
     res["load_s"] = round(t1 - t0, 3)
@@ -92,7 +101,14 @@ def measure_one(path: str) -> dict:
 def faces_errors() -> tuple[type[BaseException], ...]:
     from .models import ModelMissing
 
-    return (ModelMissing, RuntimeError, ValueError, OSError, cv2_error())
+    errs: list[type[BaseException]] = [ModelMissing, RuntimeError, ValueError, OSError, cv2_error()]
+    try:
+        from onnxruntime.capi.onnxruntime_pybind11_state import Fail, InvalidArgument
+
+        errs += [Fail, InvalidArgument]
+    except ImportError:
+        pass
+    return tuple(errs)
 
 
 def cv2_error() -> type[BaseException]:
@@ -185,14 +201,15 @@ def _store(key, data, err, measurements, errors, cache):
 
 def write_report(result: ScanResult) -> Path:
     out = result.folder / WORK_DIR / "report.csv"
-    cols = ["file", "verdict", "reasons", "sharpness", "sharpness_global", "blur_anisotropy",
+    cols = ["file", "verdict", "reasons", "group", "group_size", "best_in_group", "score", "sharpness", "sharpness_global", "blur_anisotropy",
             "highlights_clipped", "shadows_clipped", "mean_luma", "noise", "preview_source", "capture_time"]
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(cols)
         for path in sorted(result.verdicts):
             m, v = result.measurements[path], result.verdicts[path]
-            w.writerow([Path(path).name, v.verdict, "; ".join(v.reasons)] + [m.get(c) for c in cols[3:]])
+            w.writerow([Path(path).name, v.verdict, "; ".join(v.reasons), v.group, v.group_size,
+                        v.best_in_group, v.score] + [m.get(c) for c in cols[7:]])
         for path, err in sorted(result.errors.items()):
             w.writerow([Path(path).name, "error", err] + [""] * (len(cols) - 3))
     return out

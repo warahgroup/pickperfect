@@ -33,7 +33,7 @@ class TechnicalResult:
 
 
 _IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
-PRE_SMOOTH_SIGMA = 1.0  # light smoothing so sensor noise does not look like detail
+PRE_SMOOTH_SIGMA = 1.15  # smoothing so sensor noise does not look like detail
 
 
 def _op_noise_gain() -> float:

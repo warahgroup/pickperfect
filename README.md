@@ -69,4 +69,4 @@ pytest
 
 ## Licence
 
-MIT.
+Proprietary. Copyright (c) 2026 warahgroup. All rights reserved. See LICENSE and THIRD_PARTY_NOTICES.md.
