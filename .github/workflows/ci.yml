@@ -22,6 +22,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      - name: Linux libraries for MediaPipe
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libegl1 libgles2
       - name: Install
         run: python -m pip install -e ".[dev]"
       - name: Cache models
