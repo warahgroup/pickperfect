@@ -1,0 +1,179 @@
+"""Faces: where they are, whether eyes are open, whether the face is in focus.
+
+Pipeline per photo
+1. YuNet finds faces on the 2048 px analysis image (fast mode; RetinaFace R50
+   plugs in behind the same FaceDetector interface for "Maximum" mode).
+2. Each face is cut out of the 4096 px detail image with a margin.
+3. MediaPipe Face Landmarker reads that crop and gives blink and smile scores
+   (blendshapes) plus eye landmarks.
+4. Sharpness is measured on the face and on each eye in the detail image.
+
+Both models are loaded once per worker process and reused.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+import cv2
+import numpy as np
+
+from .checks import sharpness_in_region
+from .models import model_path
+
+MIN_FACE_PX = 24            # faces smaller than this on the analysis image are ignored
+DETECT_SCORE = 0.75
+CROP_MARGIN = 0.45          # extra space around a face box for the landmarker
+LANDMARK_SIZE = 384         # face crops are resized to this for MediaPipe
+BLINK_CLOSED = 0.55         # blendshape score above which an eye counts as closed
+
+# MediaPipe face-mesh landmark indices around each eye
+_EYE_A = [33, 160, 158, 133, 153, 144, 163, 7, 246, 161, 159, 157, 173, 155, 154, 145]
+_EYE_B = [362, 385, 387, 263, 373, 380, 390, 249, 466, 388, 386, 384, 398, 382, 381, 374]
+
+
+@dataclass
+class Face:
+    box: tuple[float, float, float, float]   # x, y, w, h as fractions of the image
+    detect_score: float
+    size_rank: int = 0                       # 0 = largest face in the photo
+    relative_size: float = 1.0               # area / largest face area
+    landmarks_found: bool = False
+    blink_left: float | None = None          # 0 open .. 1 closed (image left)
+    blink_right: float | None = None
+    smile: float | None = None
+    face_sharpness: float = 0.0
+    eye_sharpness: float | None = None       # the sharper of the two eyes
+
+    @property
+    def eyes_closed(self) -> bool:
+        return (self.landmarks_found and self.blink_left is not None and self.blink_right is not None
+                and min(self.blink_left, self.blink_right) >= BLINK_CLOSED)
+
+    @property
+    def one_eye_closed(self) -> bool:
+        return (self.landmarks_found and self.blink_left is not None and self.blink_right is not None
+                and max(self.blink_left, self.blink_right) >= BLINK_CLOSED and not self.eyes_closed)
+
+
+@dataclass
+class FaceResult:
+    faces: list[Face] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {"faces": [asdict(f) | {"eyes_closed": f.eyes_closed, "one_eye_closed": f.one_eye_closed}
+                          for f in self.faces]}
+
+
+class _Models:
+    detector = None
+    landmarker = None
+
+
+def _detector(w: int, h: int):
+    if _Models.detector is None:
+        _Models.detector = cv2.FaceDetectorYN.create(str(model_path("yunet.onnx")), "", (w, h),
+                                                     DETECT_SCORE, 0.3, 5000)
+    _Models.detector.setInputSize((w, h))
+    return _Models.detector
+
+
+def _landmarker():
+    if _Models.landmarker is None:
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        # Load from bytes, not a path: MediaPipe cannot open paths with
+        # non-ASCII characters on Windows (e.g. a Tamil user name).
+        data = model_path("face_landmarker.task").read_bytes()
+        opts = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_buffer=data),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=1,
+            min_face_detection_confidence=0.3,
+            min_face_presence_confidence=0.3,
+            output_face_blendshapes=True,
+        )
+        _Models.landmarker = vision.FaceLandmarker.create_from_options(opts)
+    return _Models.landmarker
+
+
+def detect_faces(bgr: np.ndarray) -> list[tuple[np.ndarray, float]]:
+    """Face boxes (x, y, w, h in pixels of bgr) with detection scores."""
+    h, w = bgr.shape[:2]
+    _, found = _detector(w, h).detect(bgr)
+    if found is None:
+        return []
+    out = []
+    for row in found:
+        x, y, bw, bh = row[:4]
+        if min(bw, bh) < MIN_FACE_PX:
+            continue
+        out.append((np.array([x, y, bw, bh], np.float32), float(row[-1])))
+    return out
+
+
+def _square_crop(img: np.ndarray, box: np.ndarray, margin: float) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    H, W = img.shape[:2]
+    x, y, w, h = box
+    side = max(w, h) * (1 + 2 * margin)
+    cx, cy = x + w / 2, y + h / 2
+    x0, y0 = int(max(cx - side / 2, 0)), int(max(cy - side / 2, 0))
+    x1, y1 = int(min(cx + side / 2, W)), int(min(cy + side / 2, H))
+    return img[y0:y1, x0:x1], (x0, y0, x1 - x0, y1 - y0)
+
+
+def _eye_box(points: np.ndarray) -> tuple[int, int, int, int]:
+    x0, y0 = points.min(axis=0)
+    x1, y1 = points.max(axis=0)
+    w, h = x1 - x0, y1 - y0
+    pad_x, pad_y = w * 0.35, max(h, w * 0.4) * 0.8
+    return int(x0 - pad_x), int(y0 - pad_y), int(w + 2 * pad_x), int(h + 2 * pad_y)
+
+
+def analyze_faces(bgr: np.ndarray, detail: np.ndarray) -> FaceResult:
+    import mediapipe as mp
+
+    H, W = bgr.shape[:2]
+    scale = detail.shape[1] / W
+    found = detect_faces(bgr)
+    if not found:
+        return FaceResult()
+    areas = [b[2] * b[3] for b, _ in found]
+    largest = max(areas)
+    order = np.argsort(areas)[::-1]
+
+    faces: list[Face] = []
+    for rank, idx in enumerate(order):
+        box, score = found[idx]
+        f = Face(
+            box=(float(box[0] / W), float(box[1] / H), float(box[2] / W), float(box[3] / H)),
+            detect_score=round(score, 3),
+            size_rank=rank,
+            relative_size=round(float(areas[idx] / largest), 3),
+        )
+        dbox = box * scale
+        f.face_sharpness = round(sharpness_in_region(detail, tuple(int(v) for v in dbox)), 4)
+
+        crop, (cx, cy, cw, ch) = _square_crop(detail, dbox, CROP_MARGIN)
+        if crop.size and min(crop.shape[:2]) >= 32:
+            small = cv2.resize(crop, (LANDMARK_SIZE, LANDMARK_SIZE), interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            res = _landmarker().detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+            if res.face_landmarks:
+                f.landmarks_found = True
+                bs = {c.category_name: c.score for c in res.face_blendshapes[0]} if res.face_blendshapes else {}
+                # MediaPipe names are from the subject's point of view
+                f.blink_left = round(float(bs.get("eyeBlinkRight", 0.0)), 3)
+                f.blink_right = round(float(bs.get("eyeBlinkLeft", 0.0)), 3)
+                f.smile = round(float((bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0)) / 2), 3)
+                lm = res.face_landmarks[0]
+                pts = np.array([[p.x * cw + cx, p.y * ch + cy] for p in lm], np.float32)
+                eye_scores = []
+                for ids in (_EYE_A, _EYE_B):
+                    eb = _eye_box(pts[ids])
+                    if eb[2] >= 8 and eb[3] >= 6:
+                        eye_scores.append(sharpness_in_region(detail, eb))
+                if eye_scores:
+                    f.eye_sharpness = round(float(max(eye_scores)), 4)
+        faces.append(f)
+    return FaceResult(faces)

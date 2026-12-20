@@ -1,0 +1,81 @@
+"""Where the AI model files live, and how they are checked.
+
+Models are not stored in git. `python tools/fetch_models.py` downloads them
+once (developers, CI, the installer build); the installed app ships them inside
+its folder and never goes online.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ModelFile:
+    name: str
+    url: str
+    sha256: str
+    licence: str
+
+
+MODELS: dict[str, ModelFile] = {
+    m.name: m
+    for m in [
+        ModelFile(
+            "yunet.onnx",
+            "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+            "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+            "MIT (OpenCV Zoo)",
+        ),
+        ModelFile(
+            "face_landmarker.task",
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+            "Apache 2.0 (Google MediaPipe)",
+        ),
+    ]
+}
+
+
+class ModelMissing(RuntimeError):
+    pass
+
+
+def models_dir() -> Path:
+    env = os.environ.get("PICKPERFECT_MODELS")
+    if env:
+        return Path(env)
+    if getattr(sys, "frozen", False):  # PyInstaller build
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "models"
+    return Path(__file__).resolve().parents[2] / "models"
+
+
+def model_path(name: str) -> Path:
+    p = models_dir() / name
+    if not p.is_file():
+        raise ModelMissing(f"Model file {name} is missing from {p.parent}. Run: python tools/fetch_models.py")
+    return p
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_all() -> dict[str, str]:
+    """name -> 'ok' | 'missing' | 'corrupt'"""
+    out = {}
+    for name, m in MODELS.items():
+        p = models_dir() / name
+        if not p.is_file():
+            out[name] = "missing"
+        else:
+            out[name] = "ok" if sha256_of(p) == m.sha256 else "corrupt"
+    return out

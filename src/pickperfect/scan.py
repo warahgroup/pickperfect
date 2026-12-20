@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import checks, xmp
+from . import checks, faces, xmp
 from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 3           # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 4           # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
@@ -74,11 +74,31 @@ def measure_one(path: str) -> dict:
     img = load_for_analysis(path)
     t1 = time.perf_counter()
     res = checks.analyze(img.bgr).as_dict()
+    t2 = time.perf_counter()
+    try:
+        res.update(faces.analyze_faces(img.bgr, img.detail).as_dict())
+        res["faces_error"] = None
+    except faces_errors() as e:  # face step failing must not lose the photo
+        res["faces"] = []
+        res["faces_error"] = f"{type(e).__name__}: {e}"
+    res["faces_s"] = round(time.perf_counter() - t2, 3)
     res["preview_source"] = img.source
     res["capture_time"] = img.capture_time.isoformat() if img.capture_time else None
     res["load_s"] = round(t1 - t0, 3)
-    res["analyze_s"] = round(time.perf_counter() - t1, 3)
+    res["analyze_s"] = round(t2 - t1, 3)
     return res
+
+
+def faces_errors() -> tuple[type[BaseException], ...]:
+    from .models import ModelMissing
+
+    return (ModelMissing, RuntimeError, ValueError, OSError, cv2_error())
+
+
+def cv2_error() -> type[BaseException]:
+    import cv2
+
+    return cv2.error
 
 
 @dataclass

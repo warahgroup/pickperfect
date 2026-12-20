@@ -34,11 +34,54 @@ def _blur_kind(m: dict) -> str:
     return "motion blur / camera shake" if m["blur_anisotropy"] >= 0.7 else "out of focus"
 
 
+MAIN_FACE_MIN_WIDTH = 0.04   # face at least 4% of the frame width
+MAIN_FACE_MIN_REL = 0.30     # and at least 30% of the largest face's area
+FACE_ABS_REJECT = 0.16
+FACE_ABS_REVIEW = 0.24
+
+
+def _main_faces(m: dict) -> list[tuple[int, dict]]:
+    return [(i, f) for i, f in enumerate(m.get("faces") or [])
+            if f["box"][2] >= MAIN_FACE_MIN_WIDTH and f["relative_size"] >= MAIN_FACE_MIN_REL]
+
+
+def _face_focus(f: dict) -> float:
+    return f["eye_sharpness"] if f.get("eye_sharpness") is not None else f["face_sharpness"]
+
+
+def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | None) -> None:
+    faces = m.get("faces") or []
+    if not faces:
+        return
+    main = _main_faces(m)
+    main_ids = {i for i, _ in main}
+    n = len(faces)
+    for i, f in enumerate(faces):
+        who = "the main face" if n == 1 else f"face {i + 1} of {n}"
+        if f.get("eyes_closed"):
+            if i in main_ids and preset.eyes_matter:
+                v.worsen(REJECT, f"eyes closed on {who}")
+            else:
+                v.worsen(REVIEW, f"eyes closed on {who}")
+        elif f.get("one_eye_closed") and i in main_ids:
+            v.worsen(REVIEW, f"one eye closed or half-blink on {who}")
+    for i, f in main:
+        who = "the main face" if n == 1 else f"face {i + 1} of {n}"
+        s = _face_focus(f)
+        rel = s / face_median if face_median else 1.0
+        if s < FACE_ABS_REJECT or rel < preset.rel_reject_below:
+            v.worsen(REJECT, f"{who} is out of focus")
+        elif s < FACE_ABS_REVIEW or rel < preset.rel_review_below:
+            v.worsen(REVIEW, f"{who} is slightly soft")
+
+
 def decide_all(measurements: dict[str, dict], preset: Preset) -> dict[str, Verdict]:
     """measurements: path -> TechnicalResult.as_dict(). Judged as one shoot."""
     if not measurements:
         return {}
     shoot_median = median(_sharp(m, preset) for m in measurements.values()) or 1e-6
+    face_scores = [_face_focus(f) for m in measurements.values() for _, f in _main_faces(m)]
+    face_median = median(face_scores) if len(face_scores) >= 3 else None
     out: dict[str, Verdict] = {}
     for path, m in measurements.items():
         v = Verdict(KEEP)
@@ -55,5 +98,7 @@ def decide_all(measurements: dict[str, dict], preset: Preset) -> dict[str, Verdi
             v.worsen(REVIEW, f"overexposed: {m['highlights_clipped']:.0%} of the frame is blown out")
         if m["mean_luma"] < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
             v.worsen(REVIEW, "very dark: check if it can be rescued")
+        if preset.judge_faces:
+            _faces_verdict(v, m, preset, face_median)
         out[path] = v
     return out

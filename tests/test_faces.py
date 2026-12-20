@@ -1,0 +1,67 @@
+from pathlib import Path
+
+import cv2
+import pytest
+
+from pickperfect.decide import KEEP, REJECT, REVIEW, decide_all
+from pickperfect.models import verify_all
+from pickperfect.presets import get_preset
+
+DATA = Path(__file__).parent / "data"
+models_ok = all(v == "ok" for v in verify_all().values())
+needs_models = pytest.mark.skipif(not models_ok, reason="run python tools/fetch_models.py first")
+
+
+def _m(faces, sharp=0.8):
+    return {"sharpness": sharp, "sharpness_global": 0.4, "blur_anisotropy": 0.05,
+            "highlights_clipped": 0.0, "shadows_clipped": 0.0, "mean_luma": 120, "faces": faces}
+
+
+def _face(closed=False, one=False, sharp=0.6, w=0.2, rel=1.0, eye=None):
+    return {"box": [0.4, 0.3, w, w * 1.3], "relative_size": rel, "face_sharpness": sharp,
+            "eye_sharpness": eye, "eyes_closed": closed, "one_eye_closed": one}
+
+
+def test_closed_eyes_rejected_for_weddings_review_for_sports():
+    ms = {f"p{i}": _m([_face()]) for i in range(5)}
+    ms["blink"] = _m([_face(closed=True)])
+    assert decide_all(ms, get_preset("wedding"))["blink"].verdict == REJECT
+    assert decide_all(ms, get_preset("sports"))["blink"].verdict == REVIEW
+    assert "eyes closed" in decide_all(ms, get_preset("wedding"))["blink"].reasons[0]
+
+
+def test_small_background_face_with_closed_eyes_is_only_review():
+    ms = {f"p{i}": _m([_face(), _face(w=0.02, rel=0.05)]) for i in range(5)}
+    ms["bg"] = _m([_face(), _face(closed=True, w=0.02, rel=0.05)])
+    v = decide_all(ms, get_preset("wedding"))["bg"]
+    assert v.verdict == REVIEW
+    assert "face 2 of 2" in v.reasons[0]
+
+
+def test_soft_face_on_sharp_background_is_rejected():
+    ms = {f"p{i}": _m([_face(sharp=0.6)]) for i in range(5)}
+    ms["missed"] = _m([_face(sharp=0.12)], sharp=0.9)
+    assert decide_all(ms, get_preset("wedding"))["missed"].verdict == REJECT
+    assert decide_all(ms, get_preset("wedding"))["p0"].verdict == KEEP
+
+
+def test_landscape_ignores_faces():
+    ms = {f"p{i}": _m([_face()]) for i in range(5)}
+    ms["blink"] = _m([_face(closed=True)])
+    assert decide_all(ms, get_preset("landscape"))["blink"].verdict == KEEP
+
+
+@needs_models
+def test_portrait_face_found_with_open_eyes():
+    from pickperfect.faces import analyze_faces
+    from pickperfect.imageio import load_for_analysis
+
+    im = load_for_analysis(DATA / "portrait.jpg")
+    r = analyze_faces(im.bgr, im.detail)
+    assert len(r.faces) == 1
+    f = r.faces[0]
+    assert f.landmarks_found and not f.eyes_closed
+    assert f.eye_sharpness is not None and f.eye_sharpness > 0.3
+
+    soft = analyze_faces(cv2.GaussianBlur(im.bgr, (0, 0), 3), cv2.GaussianBlur(im.detail, (0, 0), 3)).faces[0]
+    assert soft.face_sharpness < f.face_sharpness * 0.5

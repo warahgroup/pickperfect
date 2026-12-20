@@ -5,3 +5,4 @@ build/
 dist/
 .pickperfect/
 .pytest_cache/
+models/

@@ -28,6 +28,8 @@ class Preset:
     eyes_matter: bool
     # landscapes judge the whole frame, not only the sharpest part
     judge_whole_frame: bool
+    # check faces at all (focus on faces, closed eyes)
+    judge_faces: bool = True
 
 
 PRESETS: dict[str, Preset] = {
@@ -37,7 +39,7 @@ PRESETS: dict[str, Preset] = {
         Preset("event", "Event / party", 0.26, 0.40, 0.42, 0.62, 0.05, 20, True, False),
         Preset("sports", "Sports / action", 0.28, 0.42, 0.45, 0.65, 0.06, 22, False, False),
         Preset("wildlife", "Wildlife / birds", 0.30, 0.45, 0.50, 0.70, 0.05, 20, False, False),
-        Preset("landscape", "Landscape / architecture", 0.30, 0.45, 0.50, 0.70, 0.03, 18, False, True),
+        Preset("landscape", "Landscape / architecture", 0.30, 0.45, 0.50, 0.70, 0.03, 18, False, True, False),
         Preset("general", "General", 0.27, 0.40, 0.45, 0.65, 0.05, 20, True, False),
     ]
 }

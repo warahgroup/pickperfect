@@ -36,6 +36,8 @@ SUPPORTED_EXTENSIONS = RAW_EXTENSIONS | RASTER_EXTENSIONS
 # Long side, in pixels, that analysis works at. Big enough to judge focus on
 # a face, small enough to be fast.
 ANALYSIS_LONG_SIDE = 2048
+# Faces and eyes are judged on a larger copy so small eyes keep their detail.
+DETAIL_LONG_SIDE = 4096
 # Previews smaller than this are not trusted for focus checks.
 MIN_PREVIEW_LONG_SIDE = 1000
 
@@ -44,6 +46,7 @@ MIN_PREVIEW_LONG_SIDE = 1000
 class LoadedImage:
     path: Path
     bgr: np.ndarray            # 8-bit BGR, long side <= ANALYSIS_LONG_SIDE
+    detail: np.ndarray         # same picture, long side <= DETAIL_LONG_SIDE
     source: str                # "embedded-jpeg", "raw-halfsize", "raster"
     capture_time: _dt.datetime | None
     original_size: tuple[int, int] | None  # (width, height) of the full image
@@ -156,7 +159,7 @@ def _load_raster(path: Path) -> tuple[np.ndarray, str, tuple[int, int] | None]:
             raise RuntimeError("HEIC support needs the pillow-heif package") from exc
     with Image.open(path) as im:
         size = im.size
-        im.draft("RGB", (ANALYSIS_LONG_SIDE, ANALYSIS_LONG_SIDE))  # fast JPEG downscale
+        im.draft("RGB", (DETAIL_LONG_SIDE, DETAIL_LONG_SIDE))  # fast JPEG downscale
         im = ImageOps.exif_transpose(im).convert("RGB")
         arr = np.asarray(im)
     return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR), "raster", size
@@ -168,5 +171,6 @@ def load_for_analysis(path: Path | str) -> LoadedImage:
         img, source, full = _load_raw(path)
     else:
         img, source, full = _load_raster(path)
-    img = _resize_long_side(img, ANALYSIS_LONG_SIDE)
-    return LoadedImage(path, np.ascontiguousarray(img), source, read_capture_time(path), full)
+    detail = np.ascontiguousarray(_resize_long_side(img, DETAIL_LONG_SIDE))
+    small = np.ascontiguousarray(_resize_long_side(detail, ANALYSIS_LONG_SIDE))
+    return LoadedImage(path, small, detail, source, read_capture_time(path), full)
