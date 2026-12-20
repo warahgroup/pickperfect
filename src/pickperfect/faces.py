@@ -68,6 +68,61 @@ class FaceResult:
 class _Models:
     detector = None
     landmarker = None
+    retina = None
+
+
+RETINA_LONG_SIDE = 1600     # RetinaFace input size; finds faces down to ~12 px at this scale
+RETINA_SCORE = 0.8
+
+
+def _retina_priors(h: int, w: int) -> np.ndarray:
+    out = []
+    for step, sizes in ((8, (16, 32)), (16, (64, 128)), (32, (256, 512))):
+        fh, fw = int(np.ceil(h / step)), int(np.ceil(w / step))
+        ys, xs = np.meshgrid(np.arange(fh), np.arange(fw), indexing="ij")
+        cx = ((xs + 0.5) * step / w).ravel()
+        cy = ((ys + 0.5) * step / h).ravel()
+        for size in sizes:
+            out.append(np.stack([cx, cy, np.full_like(cx, size / w), np.full_like(cy, size / h)], axis=1))
+    # biubug6 order: per location, both sizes -> interleave
+    per_level = []
+    i = 0
+    for step, sizes in ((8, (16, 32)), (16, (64, 128)), (32, (256, 512))):
+        a, b = out[i], out[i + 1]
+        per_level.append(np.stack([a, b], axis=1).reshape(-1, 4))
+        i += 2
+    return np.concatenate(per_level).astype(np.float32)
+
+
+def detect_faces_retina(bgr: np.ndarray) -> list[tuple[np.ndarray, float]]:
+    """RetinaFace ResNet-50: slower than YuNet, finds far more small faces
+    (group photos, guests in the background)."""
+    from .embeddings import _open
+
+    if _Models.retina is None:
+        _Models.retina = _open("retinaface_r50.onnx")
+    H, W = bgr.shape[:2]
+    s = min(1.0, RETINA_LONG_SIDE / max(H, W))
+    img = cv2.resize(bgr, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA) if s < 1 else bgr
+    h, w = img.shape[:2]
+    x = (img.astype(np.float32) - np.array([104, 117, 123], np.float32)).transpose(2, 0, 1)[None]
+    loc, conf, _ = _Models.retina.run(None, {"input": x})
+    pri = _retina_priors(h, w)
+    loc, conf = loc[0], conf[0][:, 1]
+    keep = conf >= RETINA_SCORE
+    if not keep.any():
+        return []
+    loc, conf, pri = loc[keep], conf[keep], pri[keep]
+    cxcy = pri[:, :2] + loc[:, :2] * 0.1 * pri[:, 2:]
+    wh = pri[:, 2:] * np.exp(loc[:, 2:] * 0.2)
+    boxes = np.concatenate([cxcy - wh / 2, wh], axis=1) * np.array([w, h, w, h], np.float32) / s
+    idx = cv2.dnn.NMSBoxes(boxes.tolist(), conf.tolist(), RETINA_SCORE, 0.4)
+    out = []
+    for i in np.array(idx).ravel():
+        b = boxes[i]
+        if min(b[2], b[3]) >= MIN_FACE_PX * 0.6:
+            out.append((b.astype(np.float32), float(conf[i])))
+    return out
 
 
 def _detector(w: int, h: int):
@@ -130,12 +185,19 @@ def _eye_box(points: np.ndarray) -> tuple[int, int, int, int]:
     return int(x0 - pad_x), int(y0 - pad_y), int(w + 2 * pad_x), int(h + 2 * pad_y)
 
 
-def analyze_faces(bgr: np.ndarray, detail: np.ndarray) -> FaceResult:
+def analyze_faces(bgr: np.ndarray, detail: np.ndarray, accurate: bool = True) -> FaceResult:
     import mediapipe as mp
 
     H, W = bgr.shape[:2]
     scale = detail.shape[1] / W
-    found = detect_faces(bgr)
+    found = None
+    if accurate:
+        try:
+            found = detect_faces_retina(bgr)
+        except Exception:
+            found = None   # fall back to YuNet if the big model cannot run
+    if found is None:
+        found = detect_faces(bgr)
     if not found:
         return FaceResult()
     areas = [b[2] * b[3] for b, _ in found]

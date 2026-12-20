@@ -25,7 +25,7 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hidden + ["exifread", "PIL.Image"],
-    excludes=["tkinter", "matplotlib", "IPython", "pytest", "PySide6.QtWebEngineCore", "PySide6.Qt3DCore"],
+    excludes=["tkinter", "IPython", "pytest", "PySide6.QtWebEngineCore", "PySide6.Qt3DCore"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

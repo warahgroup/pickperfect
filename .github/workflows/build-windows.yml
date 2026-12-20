@@ -22,7 +22,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: models-v2-${{ hashFiles('src/pickperfect/models.py') }}
+          key: models-v3-${{ hashFiles('src/pickperfect/models.py') }}
       - name: Fetch models
         run: python tools/fetch_models.py
       - name: Freeze app

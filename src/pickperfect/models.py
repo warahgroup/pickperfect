@@ -49,6 +49,12 @@ MODELS: dict[str, ModelFile] = {
             "c0573e3f4140c3a7c4e9cc5912bd6b26a033b46a6a8e8af26cbea262b163bcad",
             "Apache 2.0 (Google SigLIP 2, ONNX export by onnx-community)",
         ),
+        ModelFile(
+            "retinaface_r50.onnx",
+            "https://huggingface.co/nakamura196/retinaface-r50-onnx/resolve/b4181a5aca26d7ccf0e236c7c6d9acf5d9c78f2b/retinaface_r50.onnx",
+            "ea3f7d12894980d52d3fd7f3f5cab463d48e9cfbcc06f40616bdeeab3e3f31d1",
+            "MIT (biubug6/Pytorch_Retinaface ResNet-50, ONNX export by nakamura196)",
+        ),
     ]
 }
 

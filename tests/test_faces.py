@@ -65,3 +65,17 @@ def test_portrait_face_found_with_open_eyes():
 
     soft = analyze_faces(cv2.GaussianBlur(im.bgr, (0, 0), 3), cv2.GaussianBlur(im.detail, (0, 0), 3)).faces[0]
     assert soft.face_sharpness < f.face_sharpness * 0.5
+
+
+@needs_models
+def test_retinaface_finds_small_faces_in_a_group():
+    import numpy as np
+
+    from pickperfect.faces import detect_faces_retina
+
+    face = cv2.resize(cv2.imread(str(DATA / "portrait.jpg")), (90, 90))
+    canvas = np.full((1365, 2048, 3), 90, np.uint8)
+    for i in range(12):
+        y, x = 100 + (i // 6) * 500, 100 + (i % 6) * 320
+        canvas[y:y + 90, x:x + 90] = face
+    assert len(detect_faces_retina(canvas)) == 12
