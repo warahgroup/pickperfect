@@ -278,9 +278,25 @@ def _safe(fn, *args):
         return None, f"{type(e).__name__}: {e}"
 
 
+def friendly_error(err: str) -> str:
+    """Plain words for the photographer; the technical text stays in the report."""
+    e = err.lower()
+    if "libraw" in e and ("unsupported" in e or "file format" in e):
+        return "This RAW format is not supported yet."
+    if "libraw" in e or "input/output" in e or "data error" in e or "truncat" in e or "cannot identify" in e:
+        return "The file is damaged or incomplete (for example an interrupted copy from the card)."
+    if "permission" in e or "access is denied" in e:
+        return "Windows did not allow reading this file (permission denied)."
+    if "no such file" in e or "filenotfound" in e:
+        return "The file was moved or deleted during the scan."
+    if "memory" in e:
+        return "The PC ran out of memory on this file."
+    return "This file could not be read."
+
+
 def _store(key, data, err, measurements, errors, cache):
     if err:
-        errors[key] = err
+        errors[key] = f"{friendly_error(err)} [{err}]"
     else:
         measurements[key] = data
         cache.put(Path(key), data)

@@ -651,7 +651,8 @@ class DetailPanel(QFrame):
         self.verdict.setText(f'<span style="color:{col}; font-weight:600; font-size:12pt">{label}</span>'
                              f'<span style="color:{theme.MUTED}">{extra}</span>')
         if it.error:
-            self.reasons.setText(f'<span style="color:{theme.MUTED}">Could not read this file: {it.error}</span>')
+            plain = it.error.split(" [", 1)[0]
+            self.reasons.setText(f'<span style="color:{theme.MUTED}">{plain}</span>')
         elif it.reasons:
             self.reasons.setText("<br>".join(f"• {r}" for r in it.reasons))
         else:
