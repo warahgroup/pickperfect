@@ -14,7 +14,7 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRu
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QHBoxLayout, QLabel, QListView, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
@@ -92,6 +92,7 @@ class ResultsModel(QAbstractListModel):
         self.folder = folder
         self.all: list[Item] = []
         self.rows: list[Item] = []
+        self._row_of: dict[str, int] = {}
         self.filter = "all"
         self._cache: OrderedDict[str, QPixmap] = OrderedDict()
         self._pending: set[str] = set()
@@ -113,6 +114,7 @@ class ResultsModel(QAbstractListModel):
 
     def _apply(self) -> None:
         self.rows = self.all if self.filter == "all" else [i for i in self.all if i.verdict == self.filter]
+        self._row_of = {it.path: r for r, it in enumerate(self.rows)}
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -147,18 +149,16 @@ class ResultsModel(QAbstractListModel):
         self._cache[key] = QPixmap.fromImage(img)
         while len(self._cache) > 800:
             self._cache.popitem(last=False)
-        for r, it in enumerate(self.rows):
-            if it.path == key:
-                ix = self.index(r)
-                self.dataChanged.emit(ix, ix, [Qt.DecorationRole])
-                break
+        r = self._row_of.get(key)
+        if r is not None:
+            ix = self.index(r)
+            self.dataChanged.emit(ix, ix, [Qt.DecorationRole])
 
     def refresh(self, item: Item) -> None:
-        for r, it in enumerate(self.rows):
-            if it is item:
-                ix = self.index(r)
-                self.dataChanged.emit(ix, ix)
-                return
+        r = self._row_of.get(item.path)
+        if r is not None:
+            ix = self.index(r)
+            self.dataChanged.emit(ix, ix)
 
 
 class TileDelegate(QStyledItemDelegate):
@@ -278,6 +278,25 @@ class DropZone(QFrame):
             if p.is_dir():
                 self.folder_chosen.emit(p)
                 return
+
+
+class GalleryWorker(QObject):
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, photos: list[Path], out: Path, title: str):
+        super().__init__()
+        self.photos, self.out, self.title = photos, out, title
+
+    def run(self):
+        from ..gallery import export_gallery
+
+        try:
+            self.finished.emit(export_gallery(self.photos, self.out, self.title,
+                                              progress=lambda d, t: self.progress.emit(d, t)))
+        except Exception as e:
+            self.failed.emit(str(e))
 
 
 class TeachWorker(QObject):
@@ -672,6 +691,11 @@ class ResultsPage(QWidget):
         self.move_btn = QPushButton("Sort into folders")
         self.move_btn.setToolTip("Moves photos into 1_Keep, 2_Review and 3_Reject. Nothing is deleted, and it can be undone.")
         self.move_btn.clicked.connect(self._move)
+        self.gallery_btn = QPushButton("Make client gallery")
+        self.gallery_btn.setToolTip("Creates an offline gallery of your Keep photos that opens in any browser,\n"
+                                    "with favourites your client can send back. No internet or server needed.")
+        self.gallery_btn.clicked.connect(self._gallery)
+        top.addWidget(self.gallery_btn)
         top.addWidget(self.move_btn)
         top.addWidget(self.save_xmp)
         lay.addLayout(top)
@@ -809,6 +833,50 @@ class ResultsPage(QWidget):
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Could not write the rating files:\n{e}\n\n"
                                 "Check that the folder is not read-only (for example a memory card that is locked).")
+
+    def _gallery(self):
+        if not self.result:
+            return
+        keeps = [Path(p) for p in sorted(self.result.verdicts) if final_verdict(self.result, p, self.overrides) == KEEP]
+        if not keeps:
+            QMessageBox.information(self, APP_NAME, "There are no Keep photos to put in a gallery yet.")
+            return
+        title, ok = QInputDialog.getText(self, APP_NAME, "Gallery title (your client sees this):", text=self.result.folder.name)
+        if not ok:
+            return
+        base = QFileDialog.getExistingDirectory(self, "Where should the gallery folder be created?")
+        if not base:
+            return
+        out = Path(base) / (title.strip() or "Gallery")
+        n = 2
+        while out.exists() and any(out.iterdir()):
+            out = Path(base) / f"{title.strip() or 'Gallery'} ({n})"
+            n += 1
+        dlg = QProgressDialog("Making the gallery…", None, 0, len(keeps), self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setMinimumDuration(0)
+        dlg.setWindowModality(Qt.WindowModal)
+        self._gthread = QThread()
+        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery")
+        self._gworker.moveToThread(self._gthread)
+        self._gthread.started.connect(self._gworker.run)
+        self._gworker.progress.connect(lambda d, t: dlg.setValue(d))
+
+        def done(index):
+            dlg.close()
+            QMessageBox.information(self, APP_NAME, f"Gallery ready with {len(keeps):,} photos:\n{out}\n\n"
+                                    "Send the whole folder (for example as a ZIP or on a USB stick). "
+                                    "Your client opens index.html.")
+
+        def failed(msg):
+            dlg.close()
+            QMessageBox.warning(self, APP_NAME, f"Could not make the gallery:\n{msg}")
+
+        self._gworker.finished.connect(done)
+        self._gworker.failed.connect(failed)
+        self._gworker.finished.connect(self._gthread.quit)
+        self._gworker.failed.connect(self._gthread.quit)
+        self._gthread.start()
 
     def _move(self):
         if not self.result:
