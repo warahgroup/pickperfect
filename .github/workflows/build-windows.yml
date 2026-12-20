@@ -34,9 +34,12 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/shoot/DSC_0001.NEF" https://raw.githubusercontent.com/letmaik/rawpy/main/test/iss030e122639.NEF
           cp tests/data/portrait.jpg "$RUNNER_TEMP/shoot/IMG_0002.jpg"
           printf 'broken' > "$RUNNER_TEMP/shoot/broken.CR3"
+          set +e
           ./dist/PickPerfect/PickPerfect.exe --selftest "$RUNNER_TEMP/shoot" "$RUNNER_TEMP/selftest.json" &
           pid=$!; wait $pid; code=$?
-          cat "$RUNNER_TEMP/selftest.json"
+          echo "exit code: $code"
+          cat "$RUNNER_TEMP/selftest.json" || echo "no selftest.json written"
+          cat "$LOCALAPPDATA/PickPerfect/output.log" 2>/dev/null | tail -50
           exit $code
       - name: Build installer
         shell: pwsh

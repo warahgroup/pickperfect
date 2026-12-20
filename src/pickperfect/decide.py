@@ -23,6 +23,7 @@ class Verdict:
     group_size: int = 1
     best_in_group: bool = False
     score: float = 0.0
+    taste: float | None = None     # 0..1, from the "learn my style" model
 
     def worsen(self, to: str, reason: str) -> None:
         if _ORDER[to] > _ORDER[self.verdict]:
@@ -79,7 +80,10 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
             v.worsen(REVIEW, f"{who} is slightly soft")
 
 
-def decide_all(measurements: dict[str, dict], preset: Preset) -> dict[str, Verdict]:
+TASTE_REVIEW_BELOW = 0.15
+
+
+def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) -> dict[str, Verdict]:
     """measurements: path -> TechnicalResult.as_dict(). Judged as one shoot."""
     if not measurements:
         return {}
@@ -104,6 +108,14 @@ def decide_all(measurements: dict[str, dict], preset: Preset) -> dict[str, Verdi
             v.worsen(REVIEW, "very dark: check if it can be rescued")
         if preset.judge_faces:
             _faces_verdict(v, m, preset, face_median)
+        if style_model is not None:
+            from .style import features
+
+            f = features(m)
+            if f is not None:
+                v.taste = round(float(style_model.p_keep(f[None])[0]), 3)
+                if v.verdict == KEEP and v.taste < TASTE_REVIEW_BELOW:
+                    v.worsen(REVIEW, f"not your usual style (taste match {v.taste:.0%})")
         out[path] = v
     _apply_groups(out, measurements)
     return out
@@ -114,7 +126,7 @@ def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> Non
 
     for gi, members in enumerate(find_groups(measurements)):
         tiers = {p: _ORDER[out[p].verdict] for p in members}
-        g = rank_group(members, measurements, tiers)
+        g = rank_group(members, measurements, tiers, {p: out[p].taste for p in members})
         for p in members:
             v = out[p]
             v.group, v.group_size, v.score = gi, len(members), round(g.scores[p], 3)

@@ -20,7 +20,7 @@ from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 6           # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 7           # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
@@ -90,8 +90,19 @@ def _save_thumb(bgr, dest: Path) -> None:
         dest.write_bytes(buf.tobytes())
 
 
+def _worker_streams() -> None:
+    # Worker processes of a windowed .exe have no console either.
+    import sys
+
+    if sys.stdout is None or sys.stderr is None:
+        f = open(os.devnull, "w")
+        sys.stdout = sys.stdout or f
+        sys.stderr = sys.stderr or f
+
+
 def measure_one(path: str, thumb: str | None = None) -> dict:
     """Runs in a worker process. Returns a plain dict so it pickles cheaply."""
+    _worker_streams()
     t0 = time.perf_counter()
     img = load_for_analysis(path)
     if thumb:
@@ -110,9 +121,11 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     res["phash"] = embeddings.phash(img.bgr)
     try:
         res["embedding"] = embeddings.pack(embeddings.embed(img.bgr))
+        res["siglip"] = embeddings.pack(embeddings.siglip_embed(img.bgr))
         res["embedding_error"] = None
     except faces_errors() as e:
-        res["embedding"] = None
+        res["embedding"] = res.get("embedding")
+        res["siglip"] = None
         res["embedding_error"] = f"{type(e).__name__}: {e}"
     res["embed_s"] = round(time.perf_counter() - t3, 3)
     res["preview_source"] = img.source
@@ -169,6 +182,7 @@ def scan(
     progress: Callable[[int, int, str], None] | None = None,
     cancel: Callable[[], bool] | None = None,
     thumbnails: bool = False,
+    use_style: bool = True,
 ) -> ScanResult:
     """Analyse every photo in a folder. Results are cached as they arrive, so a
     cancelled or crashed run continues where it stopped next time."""
@@ -237,7 +251,12 @@ def scan(
                     progress(done, len(files), key)
     cache.close()
 
-    verdicts = decide_all(measurements, preset)
+    style_model = None
+    if use_style:
+        from .style import StyleModel
+
+        style_model = StyleModel.load()
+    verdicts = decide_all(measurements, preset, style_model)
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
 
 

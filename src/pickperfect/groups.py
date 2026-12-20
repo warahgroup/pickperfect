@@ -91,12 +91,17 @@ def frame_score(m: dict, tier: int, group_sharp_max: float, group_face_max: floa
     return float(s)
 
 
-def rank_group(members: list[str], measurements: dict[str, dict], tiers: dict[str, int]) -> Group:
+def rank_group(members: list[str], measurements: dict[str, dict], tiers: dict[str, int],
+               taste: dict[str, float | None] | None = None) -> Group:
     sharp_max = max(measurements[p]["sharpness"] for p in members) or 1e-6
     face_vals = [(f.get("eye_sharpness") or f["face_sharpness"]) for p in members
                  for f in (measurements[p].get("faces") or []) if f["relative_size"] >= 0.3]
     face_max = max(face_vals) if face_vals else 0.0
     scores = {p: frame_score(measurements[p], tiers[p], sharp_max, face_max) for p in members}
+    if taste:
+        for p in members:
+            if taste.get(p) is not None:
+                scores[p] += 1.0 * taste[p]   # your own taste breaks near-ties
     best = max(members, key=lambda p: scores[p])
     return Group(members, best, scores)
 

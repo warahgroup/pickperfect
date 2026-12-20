@@ -43,6 +43,12 @@ MODELS: dict[str, ModelFile] = {
             "f22797eabf810a75e41de68d378541ebea372122b25c4ce3ef25ff618250c20a",
             "Apache 2.0 (Meta DINOv2, ONNX export by onnx-community)",
         ),
+        ModelFile(
+            "siglip2_vision.onnx",
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model.onnx",
+            "c0573e3f4140c3a7c4e9cc5912bd6b26a033b46a6a8e8af26cbea262b163bcad",
+            "Apache 2.0 (Google SigLIP 2, ONNX export by onnx-community)",
+        ),
     ]
 }
 

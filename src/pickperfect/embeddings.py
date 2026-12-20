@@ -38,6 +38,7 @@ def hamming(a: str, b: str) -> int:
 class _Session:
     sess = None
     provider = None
+    siglip = None
 
 
 def providers() -> list[str]:
@@ -48,22 +49,36 @@ def providers() -> list[str]:
     return [p for p in order if p in available] or ["CPUExecutionProvider"]
 
 
+def _open(name: str):
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    path = str(model_path(name))
+    for prov in (providers(), ["CPUExecutionProvider"]):
+        try:
+            return ort.InferenceSession(path, opts, providers=prov)
+        except Exception:
+            if prov == ["CPUExecutionProvider"]:
+                raise
+
+
 def _session():
     if _Session.sess is None:
-        import onnxruntime as ort
-
-        opts = ort.SessionOptions()
-        opts.log_severity_level = 3
-        path = str(model_path("dinov2_small.onnx"))
-        for prov in (providers(), ["CPUExecutionProvider"]):
-            try:
-                _Session.sess = ort.InferenceSession(path, opts, providers=prov)
-                _Session.provider = _Session.sess.get_providers()[0]
-                break
-            except Exception:
-                if prov == ["CPUExecutionProvider"]:
-                    raise
+        _Session.sess = _open("dinov2_small.onnx")
+        _Session.provider = _Session.sess.get_providers()[0]
     return _Session.sess
+
+
+def siglip_embed(bgr: np.ndarray) -> np.ndarray:
+    """SigLIP 2 image embedding (768 numbers): what the photo looks like and
+    feels like. Feeds the "learn my style" model."""
+    if _Session.siglip is None:
+        _Session.siglip = _open("siglip2_vision.onnx")
+    rgb = cv2.cvtColor(cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+    x = ((rgb.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+    out = _Session.siglip.run(["pooler_output"], {"pixel_values": x})[0][0].astype(np.float32)
+    return out / (np.linalg.norm(out) + 1e-8)
 
 
 def _prep(bgr: np.ndarray) -> np.ndarray:

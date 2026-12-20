@@ -13,8 +13,8 @@ from pathlib import Path
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRunnable, QSettings, QSize, Qt,
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QListView, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QLabel, QListView, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
@@ -64,11 +64,12 @@ class ScanWorker(QObject):
 
 
 class Item:
-    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error")
+    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste")
 
-    def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None):
+    def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None):
         self.path, self.name, self.verdict, self.reasons = path, name, verdict, reasons
         self.group, self.group_size, self.best, self.error = group, group_size, best, error
+        self.taste = taste
 
 
 class ThumbLoader(QRunnable):
@@ -279,6 +280,156 @@ class DropZone(QFrame):
                 return
 
 
+class TeachWorker(QObject):
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, kept: list[Path], rejected: list[Path]):
+        super().__init__()
+        self.kept, self.rejected = kept, rejected
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        from .. import style
+
+        try:
+            model = style.teach(self.kept, self.rejected, progress=lambda d, t: self.progress.emit(d, t),
+                                cancel=lambda: self._stop)
+            self.finished.emit(model)
+        except ValueError as e:
+            self.failed.emit(str(e))
+        except Exception:
+            self.failed.emit("Something went wrong while learning.\n\n" + traceback.format_exc(limit=3))
+
+
+class TeachDialog(QDialog):
+    """Teach me: learn the photographer's taste from photos they kept and rejected before."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from .. import style
+
+        self.setWindowTitle("Teach PickPerfect your style")
+        self.setMinimumSize(720, 560)
+        self.setStyleSheet(f"QDialog {{ background: {theme.BG}; }} QListWidget {{ background: {theme.CARD}; "
+                           f"border: 1px solid {theme.BORDER}; border-radius: 8px; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.addWidget(_label("Teach me your style", "h2"))
+        lay.addWidget(_label("Show PickPerfect photos you kept and photos you threw away in past shoots. "
+                             "It learns what you like, on this PC only, and uses it to pick the best of every burst. "
+                             f"Aim for at least {style.GOOD_PER_SIDE} of each.", "muted", wrap=True))
+        cols = QHBoxLayout()
+        self.kept = self._column(cols, "Photos I kept", "Add a folder of kept photos")
+        self.rejected = self._column(cols, "Photos I rejected / deleted", "Add a folder of rejected photos")
+        lay.addLayout(cols, 1)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.hide()
+        self.status = _label("", "muted", wrap=True)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.status)
+        btns = QHBoxLayout()
+        self.reset_btn = QPushButton("Forget what it learned")
+        self.reset_btn.clicked.connect(self._reset)
+        btns.addWidget(self.reset_btn)
+        btns.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        self.train_btn = QPushButton("Learn my style")
+        self.train_btn.setObjectName("primary")
+        self.train_btn.clicked.connect(self._train)
+        btns.addWidget(close)
+        btns.addWidget(self.train_btn)
+        lay.addLayout(btns)
+        self.thread = None
+        self.worker = None
+        self._show_current()
+
+    def _column(self, parent, title, add_text) -> QListWidget:
+        box = QVBoxLayout()
+        box.addWidget(_label(title))
+        lst = QListWidget()
+        box.addWidget(lst, 1)
+        b = QPushButton(add_text)
+        b.clicked.connect(lambda: self._add(lst))
+        box.addWidget(b)
+        parent.addLayout(box)
+        return lst
+
+    def _add(self, lst: QListWidget):
+        d = QFileDialog.getExistingDirectory(self, "Choose a folder")
+        if d and not lst.findItems(d, Qt.MatchExactly):
+            lst.addItem(d)
+
+    def _show_current(self):
+        from .. import style
+
+        m = style.StyleModel.load()
+        if m:
+            i = m.info
+            self.status.setText(f"Already learned from {i['kept']:,} kept and {i['rejected']:,} rejected photos "
+                                f"({i['trained_at']}). On {i['holdout']:,} photos it had not seen, it agreed with you "
+                                f"{i['holdout_balanced_accuracy']:.0%} of the time. Add more folders to improve it.")
+        else:
+            self.status.setText("Not trained yet.")
+        self.reset_btn.setEnabled(m is not None)
+
+    def _paths(self, lst: QListWidget) -> list[Path]:
+        return [Path(lst.item(i).text()) for i in range(lst.count())]
+
+    def _train(self):
+        kept, rejected = self._paths(self.kept), self._paths(self.rejected)
+        if not kept or not rejected:
+            QMessageBox.information(self, APP_NAME, "Add at least one folder of kept photos and one of rejected photos.")
+            return
+        self.train_btn.setEnabled(False)
+        self.bar.show()
+        self.bar.setRange(0, 0)
+        self.status.setText("Looking at your photos… this can take a while for thousands of photos.")
+        self.thread = QThread()
+        self.worker = TeachWorker(kept, rejected)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(lambda d, t: (self.bar.setRange(0, max(t, 1)), self.bar.setValue(d),
+                                                   self.status.setText(f"Looking at your photos: {d:,} of {t:,}")))
+        self.worker.finished.connect(self._done)
+        self.worker.failed.connect(self._failed)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.start()
+
+    def _done(self, _model):
+        self.bar.hide()
+        self.train_btn.setEnabled(True)
+        self._show_current()
+
+    def _failed(self, msg: str):
+        self.bar.hide()
+        self.train_btn.setEnabled(True)
+        self.status.setText(msg)
+
+    def _reset(self):
+        from .. import style
+
+        if QMessageBox.question(self, APP_NAME, "Forget everything PickPerfect learned about your style?") == QMessageBox.Yes:
+            style.model_file().unlink(missing_ok=True)
+            style.TeachStore().reset()
+            self._show_current()
+
+    def reject(self):
+        if self.worker:
+            self.worker.stop()
+        if self.thread and self.thread.isRunning():
+            self.thread.quit()
+            self.thread.wait(3000)
+        super().reject()
+
+
 class HomePage(QWidget):
     start = Signal(Path, str, str, bool)
 
@@ -292,9 +443,15 @@ class HomePage(QWidget):
         outer.setContentsMargins(60, 40, 60, 40)
         outer.setSpacing(18)
         title = _label(APP_NAME, "title")
+        teach = QPushButton("Teach me your style…")
+        teach.clicked.connect(lambda: TeachDialog(self).exec())
+        head = QHBoxLayout()
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(teach)
         tag = _label("Finds blurry, shaky, closed-eye and duplicate photos, and picks the best of every burst. "
                      "Fully offline: your photos never leave this PC.", "muted", wrap=True)
-        outer.addWidget(title)
+        outer.addLayout(head)
         outer.addWidget(tag)
 
         self.drop = DropZone()
@@ -480,6 +637,9 @@ class DetailPanel(QFrame):
             self.reasons.setText("<br>".join(f"• {r}" for r in it.reasons))
         else:
             self.reasons.setText(f'<span style="color:{theme.MUTED}">Sharp, eyes open, well exposed.</span>')
+        if it.taste is not None and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Matches your style: '
+                                 f'{it.taste:.0%}</span>')
         if pm is not None:
             self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
@@ -553,7 +713,8 @@ class ResultsPage(QWidget):
         items = []
         for path, v in res.verdicts.items():
             verdict = self.overrides.get(path, v.verdict)
-            items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group))
+            items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group,
+                              taste=v.taste))
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
         items.sort(key=lambda i: i.name.lower())
@@ -608,6 +769,7 @@ class ResultsPage(QWidget):
         else:
             self.overrides[it.path] = verdict
         overrides.save(self.result.folder, self.overrides)
+        self._learned_dirty = True
         it.verdict = verdict
         row = self.view.currentIndex().row()
         if self.model.filter != "all":
@@ -620,6 +782,22 @@ class ResultsPage(QWidget):
         if row >= 0:
             self.view.setCurrentIndex(self.model.index(row))
         self._show(self.view.currentIndex())
+
+    def learn_from_changes(self):
+        """Your own changes become teaching examples; retrain when there are enough."""
+        if not self.result or not getattr(self, "_learned_dirty", False):
+            return
+        from .. import style
+
+        try:
+            n = style.learn_from_overrides(self.result.folder, self.result.measurements, self.overrides)
+            if n:
+                style.train_from_store()
+        except ValueError:
+            pass  # not enough examples yet; they are kept for next time
+        except Exception:
+            traceback.print_exc()
+        self._learned_dirty = False
 
     def _save_xmp(self):
         if not self.result:
@@ -666,7 +844,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.stack)
         self.home.start.connect(self.start_scan)
         self.scan_page.cancel.connect(self._cancel)
-        self.results.back.connect(lambda: self.stack.setCurrentWidget(self.home))
+        self.results.back.connect(self._back_home)
         self.thread: QThread | None = None
         self.worker: ScanWorker | None = None
 
@@ -683,6 +861,10 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.thread.quit)
         self.worker.failed.connect(self.thread.quit)
         self.thread.start()
+
+    def _back_home(self):
+        self.results.learn_from_changes()
+        self.stack.setCurrentWidget(self.home)
 
     def _cancel(self):
         if self.worker:
@@ -703,6 +885,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.home)
 
     def closeEvent(self, e):
+        self.results.learn_from_changes()
         if self.worker:
             self.worker.stop()
         if self.thread and self.thread.isRunning():
@@ -746,10 +929,36 @@ def selftest(folder: Path, out: Path) -> int:
     return 0 if ok else 1
 
 
+def _log_dir() -> Path:
+    d = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _ensure_streams() -> None:
+    """A windowed .exe has no console: sys.stdout/stderr are None and any
+    library that prints would crash. Send them to a log file instead."""
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            f = open(_log_dir() / "output.log", "a", encoding="utf-8", buffering=1)
+        except OSError:
+            f = open(os.devnull, "w")
+        if sys.stdout is None:
+            sys.stdout = f
+        if sys.stderr is None:
+            sys.stderr = f
+
+
 def main() -> int:
     multiprocessing.freeze_support()
+    _ensure_streams()
     if len(sys.argv) >= 4 and sys.argv[1] == "--selftest":
-        return selftest(Path(sys.argv[2]), Path(sys.argv[3]))
+        out = Path(sys.argv[3])
+        try:
+            return selftest(Path(sys.argv[2]), out)
+        except BaseException:
+            out.write_text("SELFTEST CRASHED\n" + traceback.format_exc(), encoding="utf-8")
+            return 2
     sys.excepthook = _excepthook
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
