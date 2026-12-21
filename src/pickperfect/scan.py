@@ -345,8 +345,12 @@ def _companions(p: Path) -> list[Path]:
     out = []
     for c in [p.with_suffix(".xmp"), p.with_name(p.name + ".xmp"),
               p.with_suffix(".jpg"), p.with_suffix(".JPG"), p.with_suffix(".jpeg")]:
-        if c != p and c.exists() and c not in out:
-            out.append(c)
+        if c == p or not c.exists():
+            continue
+        # Windows ignores case, so IMG.jpg and IMG.JPG can be the same file: list it once
+        if any(os.path.samefile(c, o) for o in out + [p]):
+            continue
+        out.append(c)
     return out
 
 
@@ -356,18 +360,35 @@ def apply_folders(result: ScanResult, overrides: dict[str, str] | None = None) -
     Every move is logged so `undo` can put everything back.
     """
     log = result.folder / WORK_DIR / "moves.json"
+    log.parent.mkdir(parents=True, exist_ok=True)
     moves: list[list[str]] = json.loads(log.read_text()) if log.exists() else []
-    for path in sorted(result.verdicts):
-        src = Path(path)
-        dest_dir = src.parent / FOLDER_NAMES[final_verdict(result, path, overrides)]
-        dest_dir.mkdir(exist_ok=True)
-        for f in [src] + _companions(src):
-            dest = dest_dir / f.name
-            if dest.exists():
+
+    def save_log():   # written as it goes, so undo works even if the PC stops half way
+        tmp = log.with_suffix(".tmp")
+        tmp.write_text(json.dumps(moves, indent=0))
+        os.replace(tmp, log)
+
+    try:
+        for n, path in enumerate(sorted(result.verdicts)):
+            src = Path(path)
+            if not src.exists():
                 continue
-            shutil.move(str(f), str(dest))
-            moves.append([str(f), str(dest)])
-    log.write_text(json.dumps(moves, indent=0))
+            dest_dir = src.parent / FOLDER_NAMES[final_verdict(result, path, overrides)]
+            dest_dir.mkdir(exist_ok=True)
+            group = [src] + _companions(src)
+            # same name already in the folder (e.g. two cards both had IMG_0001): give this photo
+            # and its sidecars a new name together, never skip it and never overwrite
+            stem, k = src.stem, 1
+            while any((dest_dir / (stem + f.name[len(src.stem):])).exists() for f in group):
+                stem, k = f"{src.stem}_{k}", k + 1
+            for f in group:
+                dest = dest_dir / (stem + f.name[len(src.stem):])
+                shutil.move(str(f), str(dest))   # a rename on the same drive: no copy, no extra space
+                moves.append([str(f), str(dest)])
+            if n % 50 == 0:
+                save_log()
+    finally:
+        save_log()
     return log
 
 

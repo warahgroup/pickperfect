@@ -42,3 +42,26 @@ def test_parallel_workers_match_single(tmp_path: Path):
     shutil.rmtree(tmp_path / ".pickperfect")
     b = scan(tmp_path, get_preset("wedding"), workers=2)
     assert {k: v.verdict for k, v in a.verdicts.items()} == {k: v.verdict for k, v in b.verdicts.items()}
+
+
+def test_folders_mode_moves_and_never_skips_same_names(tmp_path):
+    """Sorting moves files (no copies) and handles a name already in the folder."""
+    import cv2
+    import numpy as np
+
+    from pickperfect.decide import Verdict
+    from pickperfect.scan import ScanResult, apply_folders, undo_folders
+
+    img = (np.random.default_rng(0).random((60, 80, 3)) * 255).astype("uint8")
+    a = tmp_path / "IMG_0001.jpg"
+    cv2.imwrite(str(a), img)
+    (tmp_path / "IMG_0001.xmp").write_text("x")
+    (tmp_path / "1_Keep").mkdir()
+    (tmp_path / "1_Keep" / "IMG_0001.jpg").write_bytes(b"other card")
+    res = ScanResult(tmp_path, {str(a): {}}, {str(a): Verdict("keep")}, {}, 0.0, 1)
+    apply_folders(res)
+    assert not a.exists()
+    assert (tmp_path / "1_Keep" / "IMG_0001_1.jpg").exists() and (tmp_path / "1_Keep" / "IMG_0001_1.xmp").exists()
+    assert (tmp_path / "1_Keep" / "IMG_0001.jpg").read_bytes() == b"other card"
+    undo_folders(tmp_path)
+    assert a.exists() and (tmp_path / "IMG_0001.xmp").exists()
