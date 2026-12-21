@@ -87,3 +87,84 @@ def read_rating(sidecar: Path) -> tuple[int | None, str | None]:
     r = re.search(r'xmp:Rating\s*=\s*"(-?\d+)"', text) or re.search(r"<xmp:Rating>(-?\d+)</xmp:Rating>", text)
     lab = re.search(r'xmp:Label\s*=\s*"([^"]*)"', text) or re.search(r"<xmp:Label>([^<]*)</xmp:Label>", text)
     return (int(r.group(1)) if r else None, lab.group(1) if lab else None)
+
+
+# ----------------------------------------------------------------- inside JPGs
+#
+# Lightroom reads sidecars only for RAW files. For a JPG it reads the XMP block
+# inside the file, so the rating goes there. Only that metadata block is added
+# or changed: the picture data is copied byte for byte, never re-encoded.
+
+_XMP_SIG = b"http://ns.adobe.com/xap/1.0/\x00"
+JPEG_EXTS = {".jpg", ".jpeg"}
+
+
+def _segments(data: bytes) -> tuple[list[tuple[int, int, int]], int]:
+    """(marker, start, end) of each header segment before the image data, and
+    where the image data begins."""
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG file")
+    i, segs = 2, []
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            raise ValueError("damaged JPEG header")
+        marker = data[i + 1]
+        if marker == 0xFF:          # padding
+            i += 1
+            continue
+        if marker == 0xDA:          # start of scan: picture data follows
+            return segs, i
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        end = i + 2 + length
+        if length < 2 or end > len(data):
+            raise ValueError("damaged JPEG header")
+        segs.append((marker, i, end))
+        i = end
+    raise ValueError("damaged JPEG: no picture data")
+
+
+def write_jpeg_rating(image: Path, rating: int, label: str) -> None:
+    data = image.read_bytes()
+    segs, _ = _segments(data)
+    xmp_seg = next(((s, e) for m, s, e in segs if m == 0xE1 and data[s + 4:s + 4 + len(_XMP_SIG)] == _XMP_SIG), None)
+    if xmp_seg:
+        old = data[xmp_seg[0] + 4 + len(_XMP_SIG):xmp_seg[1]].decode("utf-8", errors="replace")
+        text = _set_field(_set_field(old, "Rating", str(rating)), "Label", label)
+        start, end = xmp_seg
+    else:
+        text = TEMPLATE.format(rating=rating, label=escape(label))
+        # after the APP0 (JFIF) and APP1 (Exif) blocks at the top, where readers expect it
+        start = 2
+        for m, s, e in segs:
+            if m in (0xE0, 0xE1):
+                start = e
+            else:
+                break
+        end = start
+    payload = _XMP_SIG + text.encode("utf-8")
+    if len(payload) + 2 > 0xFFFF:
+        raise ValueError("the XMP block in this JPG is too large to update")
+    seg = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    out = data[:start] + seg + data[end:]
+    _segments(out)   # still a valid header
+    fd, tmp = tempfile.mkstemp(prefix=".pickperfect-", suffix=image.suffix, dir=image.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(out)
+        os.replace(tmp, image)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def read_jpeg_rating(image: Path) -> tuple[int | None, str | None]:
+    data = image.read_bytes()
+    segs, _ = _segments(data)
+    for m, s, e in segs:
+        if m == 0xE1 and data[s + 4:s + 4 + len(_XMP_SIG)] == _XMP_SIG:
+            text = data[s + 4 + len(_XMP_SIG):e].decode("utf-8", errors="replace")
+            r = re.search(r'xmp:Rating\s*=\s*"(-?\d+)"', text) or re.search(r"<xmp:Rating>(-?\d+)</xmp:Rating>", text)
+            lab = re.search(r'xmp:Label\s*=\s*"([^"]*)"', text) or re.search(r"<xmp:Label>([^<]*)</xmp:Label>", text)
+            return (int(r.group(1)) if r else None, lab.group(1) if lab else None)
+    return None, None

@@ -134,3 +134,26 @@ def test_helpers_limited_by_free_memory(monkeypatch):
     assert scan_mod.default_workers() == 1
     monkeypatch.setattr(scan_mod, "available_memory_gb", lambda: 64.0)
     assert scan_mod.default_workers() == scan_mod.MAX_WORKERS
+
+
+def test_jpg_rating_written_inside_file_picture_unchanged(tmp_path):
+    from PIL import Image
+    import numpy as np
+
+    from pickperfect import xmp
+
+    rng = np.random.default_rng(3)
+    p = tmp_path / "DSC_0001.JPG"
+    ex = Image.Exif()
+    ex[0x0110] = "NIKON Z 6"
+    Image.fromarray((rng.random((120, 160, 3)) * 255).astype("uint8")).save(p, quality=90, exif=ex.tobytes())
+    before = np.asarray(Image.open(p))
+    xmp.write_jpeg_rating(p, 3, "Green")
+    assert xmp.read_jpeg_rating(p) == (3, "Green")
+    xmp.write_jpeg_rating(p, -1, "Red")          # changing it again replaces, never adds a second block
+    assert xmp.read_jpeg_rating(p) == (-1, "Red")
+    assert open(p, "rb").read().count(b"http://ns.adobe.com/xap/1.0/\x00") == 1
+    im = Image.open(p)
+    assert np.array_equal(np.asarray(im), before)  # picture data untouched
+    assert im.getexif()[0x0110] == "NIKON Z 6"     # camera info kept
+    assert 'xmp:Rating="-1"' in im.info.get("xmp", b"").decode()

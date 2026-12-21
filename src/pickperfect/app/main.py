@@ -1018,8 +1018,8 @@ class ResultsPage(QWidget):
         top.addWidget(self.heading, 1)
         self.save_xmp = QPushButton("Save ratings for Lightroom")
         self.save_xmp.setObjectName("primary")
-        self.save_xmp.setToolTip("Writes star ratings and colour labels to .xmp files next to your photos.\n"
-                                 "Lightroom, Capture One, Bridge and darktable read them. Your RAW files are not changed.")
+        self.save_xmp.setToolTip("Writes star ratings and colour labels that Lightroom, Capture One, Bridge and darktable read.\n"
+                                 "RAW: a small .xmp file next to the photo. JPG: inside the file's metadata (the picture is not changed).")
         self.save_xmp.clicked.connect(self._save_xmp)
         self.move_btn = QPushButton("Sort into folders")
         self.move_btn.setToolTip("Moves photos into 1_Keep, 2_Review and 3_Reject. Nothing is deleted, and it can be undone.")
@@ -1194,21 +1194,14 @@ class ResultsPage(QWidget):
     def _save_xmp(self):
         if not self.result:
             return
-        from ..imageio import is_raw
-
-        raws = sum(1 for p in self.result.verdicts if is_raw(Path(p)))
-        if raws == 0:
-            if QMessageBox.question(
-                    self, APP_NAME, "These photos are JPGs. Lightroom reads rating files only for RAW photos, so "
-                    "it will not see these ratings.\n\nFor JPGs, \"Sort into folders\" works with every program.\n\n"
-                    "Save the rating files anyway (for Bridge or darktable)?") != QMessageBox.Yes:
-                return
         try:
             n = apply_xmp(self.result, "lightroom", self.effective())   # one small .xmp per photo
-            extra = ("" if raws == len(self.result.verdicts) or raws == 0 else
-                     f"\n\nNote: Lightroom only reads them for the {raws:,} RAW photos, not for JPGs.")
-            QMessageBox.information(self, APP_NAME, f"Saved ratings for {n:,} photos.\n\n"
-                                    "In Lightroom: select the photos, then Metadata › Read Metadata from Files." + extra)
+            QMessageBox.information(
+                self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, "
+                "Reject = rejected flag, red.\n\nNew import: Lightroom shows them straight away.\n"
+                "Already in Lightroom: select the photos, then Metadata › Read Metadata from Files.\n\n"
+                "RAW photos get a small .xmp file next to them. For JPGs the rating is written inside the "
+                "file, the way Lightroom does it; the picture itself is not changed.")
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Could not write the rating files:\n{e}\n\n"
                                 "Check that the folder is not read-only (for example a memory card that is locked).")

@@ -77,6 +77,11 @@ class Cache:
             self.db.commit()
             self._pending = 0
 
+    def refresh(self, p: Path) -> None:
+        """The file changed only in its metadata: keep the analysis, update size and time."""
+        st = p.stat()
+        self.db.execute("UPDATE m SET size=?, mtime=? WHERE path=?", (st.st_size, st.st_mtime, str(p)))
+
     def close(self) -> None:
         self.db.commit()
         self.db.close()
@@ -498,11 +503,26 @@ def final_verdict(result: ScanResult, path: str, overrides: dict[str, str] | Non
 
 
 def apply_xmp(result: ScanResult, style: str = "lightroom", overrides: dict[str, str] | None = None) -> int:
+    """RAW: a small .xmp sidecar next to the photo (the RAW is never touched).
+    JPG: inside the file's own XMP block, because Lightroom ignores sidecars
+    for JPGs (the picture data is copied unchanged)."""
     n = 0
-    for path in result.verdicts:
-        v = final_verdict(result, path, overrides)
-        xmp.write_rating(Path(path), RATING[v], LABEL[v], style)
-        n += 1
+    cache = Cache(result.folder)
+    try:
+        for path in result.verdicts:
+            v = final_verdict(result, path, overrides)
+            p = Path(path)
+            if p.suffix.lower() in xmp.JPEG_EXTS:
+                xmp.write_jpeg_rating(p, RATING[v], LABEL[v])
+                cache.refresh(p)   # same picture: keep its analysis
+                for sc in xmp.sidecar_paths(p, "both"):
+                    if sc.exists():   # a sidecar someone already made stays in step
+                        xmp.write_rating(p, RATING[v], LABEL[v], "lightroom" if sc == p.with_suffix(".xmp") else "darktable")
+            else:
+                xmp.write_rating(p, RATING[v], LABEL[v], style)
+            n += 1
+    finally:
+        cache.close()
     return n
 
 

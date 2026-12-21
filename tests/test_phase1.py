@@ -120,7 +120,9 @@ def test_xmp_written_and_existing_sidecar_preserved(shoot: Path):
     apply_xmp(res)
     assert xmp.read_rating(keep) == (3, "Green")
     assert 'crs:Exposure2012="+0.50"' in keep.read_text()
-    assert xmp.read_rating(shoot / "shake.xmp") == (-1, "Red")
+    # JPGs: the rating goes inside the file (Lightroom ignores sidecars for JPGs); no new sidecar
+    assert xmp.read_jpeg_rating(shoot / "shake.jpg") == (-1, "Red")
+    assert not (shoot / "shake.xmp").exists()
 
 
 def test_folders_and_undo(shoot: Path):
