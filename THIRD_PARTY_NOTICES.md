@@ -20,6 +20,8 @@ the notices below must ship with the app.
 | SFace face recognition (OpenCV Zoo) | grouping photos by person when arranging | Apache 2.0 |
 | RetinaFace ResNet-50 (biubug6/Pytorch_Retinaface), ONNX export | small faces | MIT |
 | RF-DETR base (Roboflow), ONNX export by onnx-community | main subject when there is no face | Apache 2.0 |
+| pi-heif (decode only, no encoder) | reading HEIC / HEIF / HIF photos | BSD 3-Clause |
+| libheif, libde265 (inside pi-heif) | HEIC / HEIF decoding | LGPL 3.0 (dynamically linked DLLs, replaceable) |
 | PySide6 / Qt 6 | app window | LGPL 3.0 (dynamically linked) |
 
-Full licence texts are included in the installer's `licenses` folder.
+Full licence texts are installed with the app, in the `_internal\licenses` folder of the install folder.

@@ -484,3 +484,60 @@ def cull_to_target(verdicts: dict[str, Verdict], target: int, manual: dict[str, 
         if new != verdicts[p].verdict:
             changes[p] = new
     return changes
+
+
+# ----------------------------------------------------------------- summaries
+
+_CATEGORIES = [
+    ("Camera shake", "Camera shake"), ("Missed focus on the eyes", "Missed focus on eyes"),
+    ("Eyes not sharp", "Missed focus on eyes"), ("Eyes slightly soft", "Soft eyes"),
+    ("Missed focus on the main subject", "Missed focus"), ("Missed focus", "Missed focus"),
+    ("Main subject", "Soft subject"), ("Slightly soft", "Slightly soft"), ("Blink", "Blink"),
+    ("Half-blink", "Half-blink"), ("Composition", "Face cut at the edge"), ("Overexposed", "Overexposed"),
+    ("Very bright", "Overexposed"), ("Highlights clipped", "Clipped highlights"),
+    ("Underexposed", "Underexposed"), ("Severely underexposed", "Underexposed"), ("Tilted", "Tilted"),
+    ("Heavy noise", "Noise"), ("Flash did not fire", "Missed flash"), ("Not your usual style", "Not your style"),
+    ("weaker duplicate", "Weaker duplicate"), ("almost as good", "Similar frame"),
+]
+
+
+def reason_category(reason: str) -> str | None:
+    """Short name of the problem a reason describes, for the 'why rejected' summary."""
+    for prefix, name in _CATEGORIES:
+        if reason.startswith(prefix):
+            return name
+    return None
+
+
+def why_summary(verdicts: dict[str, "Verdict"], final: dict[str, str] | None = None,
+                which: str = REJECT) -> list[tuple[str, int]]:
+    """[('Camera shake', 42), ('Blink', 30), ...] for the photos that ended up in `which`."""
+    final = final or {}
+    counts: dict[str, int] = {}
+    for p, v in verdicts.items():
+        if final.get(p, v.verdict) != which:
+            continue
+        cats = {reason_category(r) for r in v.reasons} - {None}
+        if not cats and p in final:
+            cats = {"Your choice"}
+        for c in cats:
+            counts[c] = counts.get(c, 0) + 1
+    return sorted(counts.items(), key=lambda kv: -kv[1])
+
+
+def rescue_candidates(verdicts: dict[str, "Verdict"], final: dict[str, str] | None = None) -> list[str]:
+    """When every frame of a burst ended up rejected, its best frame: so no moment is lost.
+    Also any single rejected photo of a ⭐ moment (should not happen, but never lose one)."""
+    final = final or {}
+    eff = {p: final.get(p, v.verdict) for p, v in verdicts.items()}
+    groups: dict[int, list[str]] = {}
+    out = []
+    for p, v in verdicts.items():
+        if v.group is not None:
+            groups.setdefault(v.group, []).append(p)
+        elif v.star and eff[p] == REJECT and p not in final:
+            out.append(p)
+    for members in groups.values():
+        if all(eff[p] == REJECT for p in members) and not any(p in final for p in members):
+            out.append(max(members, key=lambda p: verdicts[p].score))
+    return sorted(out)

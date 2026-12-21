@@ -6,11 +6,23 @@ from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).parent
 datas, binaries, hidden = [], [], []
-for pkg in ("mediapipe", "onnxruntime", "rawpy", "cv2", "tokenizers"):
+for pkg in ("mediapipe", "onnxruntime", "rawpy", "cv2", "tokenizers", "pi_heif"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hidden += h
+
+# licence texts of every bundled package, for the installer's licenses folder
+from importlib import metadata as _md
+
+for _dist in ("mediapipe", "onnxruntime-directml", "onnxruntime", "rawpy", "opencv-python-headless", "tokenizers",
+              "pi-heif", "PySide6", "PySide6-Essentials", "shiboken6", "numpy", "pillow", "exifread"):
+    try:
+        for _f in _md.distribution(_dist).files or []:
+            if any(k in _f.name.upper() for k in ("LICENSE", "LICENCE", "COPYING", "NOTICE")):
+                datas.append((str(_f.locate()), f"licenses/{_dist}/{Path(str(_f)).parent.as_posix()}"))
+    except _md.PackageNotFoundError:
+        pass
 
 datas += [
     (str(ROOT / "models"), "models"),

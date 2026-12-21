@@ -653,8 +653,10 @@ def _make_links(plan: Plan, opts: Options, log, current) -> tuple[int, str | Non
             n += 1
     except OSError as e:
         # FAT/exFAT cards and some network drives cannot hold hard links: write lists instead
+        from .scan import drop_link
+
         for f in log._links:
-            Path(f).unlink(missing_ok=True)
+            drop_link(Path(f))
         _write_lists(plan, opts, current)
         return 0, (f"This drive cannot make linked folders ({e.strerror or e}). "
                    "The album picks and people are saved as lists in the .pickperfect folder instead.")

@@ -131,14 +131,8 @@ def find_peaks(measurements: dict[str, dict], times: dict[str, float] | None = N
     return out
 
 
-def find_couple(measurements: dict[str, dict], scores: dict[str, float]) -> tuple[dict[str, Star], tuple | None]:
-    """The two most photographed people who are often together: very likely
-    the bride and groom. Marks their best portraits and best photos together."""
-    from .arrange import find_people
-
-    people = find_people(measurements, list(measurements))
-    if len(people) < 2:
-        return {}, None
+def pick_couple(people) -> tuple | None:
+    """Of the most photographed people, the two seen together most often."""
     top = people[:6]
     best_pair, best_n = None, 0
     for a in range(len(top)):
@@ -146,9 +140,18 @@ def find_couple(measurements: dict[str, dict], scores: dict[str, float]) -> tupl
             n = len(set(top[a].photos) & set(top[b].photos))
             if n > best_n:
                 best_pair, best_n = (top[a], top[b]), n
-    if not best_pair or best_n < 5:
+    return best_pair if best_pair and best_n >= 5 else None
+
+
+def find_couple(measurements: dict[str, dict], scores: dict[str, float]) -> tuple[dict[str, Star], tuple | None]:
+    """The two most photographed people who are often together: very likely
+    the bride and groom. Marks their best portraits and best photos together."""
+    from .arrange import find_people
+
+    pair = pick_couple(find_people(measurements, list(measurements)))
+    if not pair:
         return {}, None
-    a, b = best_pair
+    a, b = pair
     out: dict[str, Star] = {}
     together = sorted(set(a.photos) & set(b.photos), key=lambda p: -scores.get(p, 0))
     for p in together[:KEEP_PER_MOMENT * 4]:

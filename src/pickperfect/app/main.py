@@ -14,8 +14,8 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRu
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
-                               QStackedWidget, QStyle, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
+                               QGridLayout, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QMenu, QStackedWidget, QStyle, QToolButton, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
 from ..decide import KEEP, REJECT, REVIEW
@@ -66,15 +66,17 @@ class ScanWorker(QObject):
 
 class Item:
     __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked",
-                 "people")
+                 "people", "star", "settings")
 
     def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
-                 checked="", people=""):
+                 checked="", people="", star=None, settings=""):
         self.path, self.name, self.verdict, self.reasons = path, name, verdict, reasons
         self.group, self.group_size, self.best, self.error = group, group_size, best, error
         self.taste = taste
         self.checked = checked    # what was checked and found fine, in words
         self.people = people      # e.g. "12 people · 9 smiling"
+        self.star = star          # ⭐ very important moment, e.g. "Thali (mangalsutra) tying"
+        self.settings = settings  # "1/250 s · f/2.8 · ISO 800 · 85 mm"
 
 
 def people_text(m: dict) -> str:
@@ -87,6 +89,15 @@ def people_text(m: dict) -> str:
     if read:
         text += f"  ·  {smiling} of {read} smiling" if read > 1 else ("  ·  smiling" if smiling else "  ·  not smiling")
     return text
+
+
+def _settings(m: dict) -> str:
+    from ..decide import settings_text
+
+    try:
+        return settings_text(m)
+    except Exception:
+        return ""
 
 
 def checked_text(m: dict) -> str:
@@ -222,6 +233,17 @@ class TileDelegate(QStyledItemDelegate):
             if it.verdict == "error":
                 p.setPen(QColor(theme.MUTED))
                 p.drawText(img_r, Qt.AlignCenter, "Can't read this file")
+        if it.star:
+            badge = QRect(img_r.x() + 6, img_r.y() + 6, 26, 26)
+            bp = QPainterPath()
+            bp.addEllipse(badge)
+            p.fillPath(bp, QColor(theme.STAR or theme.ACCENT))
+            p.setPen(QColor(theme.ON_ACCENT))
+            bf = QFont(p.font())
+            bf.setBold(True)
+            bf.setPointSizeF(11)
+            p.setFont(bf)
+            p.drawText(badge, Qt.AlignCenter, "★")
         # verdict pill
         col = QColor(theme.VERDICT_COLOR.get(it.verdict, theme.ERROR))
         pill = QRect(r.x() + 8, r.bottom() - 48, 76, 22)
@@ -244,7 +266,7 @@ class TileDelegate(QStyledItemDelegate):
         if it.group_size > 1:
             sub_r = QRect(r.x() + 10, pill.bottom() + 2, r.width() - 20, 20)
             if it.best:
-                p.setPen(QColor(theme.ACCENT_HOVER))
+                p.setPen(QColor(theme.STAR or theme.ACCENT_HOVER))
                 p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Best of {it.group_size} similar")
             else:
                 p.setPen(QColor(theme.MUTED))
@@ -275,7 +297,7 @@ class DropZone(QFrame):
         lay.setAlignment(Qt.AlignCenter)
         self.title = _label("Drop a shoot folder here", "h2")
         self.title.setAlignment(Qt.AlignCenter)
-        self.sub = _label("RAW (CR3, NEF, ARW, RAF, ORF, RW2, DNG…) and JPEG", "muted")
+        self.sub = _label("RAW (CR3, NEF, ARW, RAF, ORF, RW2, DNG…), JPEG, HEIC / HIF, TIFF, PNG and more", "muted")
         self.sub.setAlignment(Qt.AlignCenter)
         btn = QPushButton("Choose folder…")
         btn.clicked.connect(self._browse)
@@ -316,16 +338,17 @@ class GalleryWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, photos: list[Path], out: Path, title: str):
+    def __init__(self, photos: list[Path], out: Path, title: str, sections: list[str] | None = None):
         super().__init__()
-        self.photos, self.out, self.title = photos, out, title
+        self.photos, self.out, self.title, self.sections = photos, out, title, sections
 
     def run(self):
         from ..gallery import export_gallery
 
         try:
             self.finished.emit(export_gallery(self.photos, self.out, self.title,
-                                              progress=lambda d, t: self.progress.emit(d, t)))
+                                              progress=lambda d, t: self.progress.emit(d, t),
+                                              sections=self.sections))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -393,6 +416,154 @@ class PreviewLoader(QRunnable):
         except Exception:
             img = QImage()
         self.sink.loaded.emit(self.path, img)
+
+
+class DetailLoader(QRunnable):
+    """The larger analysis image, for zooming into faces."""
+
+    def __init__(self, path: str, sink: "ThumbSink"):
+        super().__init__()
+        self.path, self.sink = path, sink
+
+    def run(self) -> None:
+        try:
+            import cv2
+
+            from ..imageio import load_for_analysis
+
+            bgr = load_for_analysis(self.path).detail
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            img = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+        except Exception:
+            img = QImage()
+        self.sink.loaded.emit(self.path, img)
+
+
+def face_crops(img: QImage, faces: list[dict], limit: int = 6) -> list[tuple[QPixmap, str]]:
+    """Each main face cut out of the photo with room around it, biggest first."""
+    out = []
+    if img.isNull():
+        return out
+    W, H = img.width(), img.height()
+    for f in sorted(faces, key=lambda f: -f["box"][2])[:limit]:
+        x, y, w, h = f["box"]
+        cx, cy, side = (x + w / 2) * W, (y + h / 2) * H, max(w * W, h * H) * 1.5
+        r = QRect(int(cx - side / 2), int(cy - side / 2), int(side), int(side)).intersected(QRect(0, 0, W, H))
+        if r.width() < 8:
+            continue
+        pm = QPixmap.fromImage(img.copy(r)).scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if f.get("eyes_closed"):
+            note = "eyes closed"
+        elif f.get("one_eye_closed"):
+            note = "one eye closed"
+        elif f.get("blink_left") is not None:
+            note = "eyes open"
+        else:
+            note = ""
+        if f.get("smile") is not None:
+            note += (" · " if note else "") + ("smiling" if f["smile"] >= 0.35 else "not smiling")
+        out.append((pm, note))
+    return out
+
+
+class CloserDialog(QDialog):
+    """Look closer: similar frames side by side, with every face zoomed in."""
+
+    decided = Signal(str, str)     # path, verdict
+
+    def __init__(self, items: list["Item"], measurements: dict[str, dict], parent=None):
+        super().__init__(parent)
+        self.items = items[:6]
+        self.measurements = measurements
+        self.setWindowTitle(f"{APP_NAME} · " + ("Compare similar frames" if len(items) > 1 else "Look closer"))
+        self.resize(min(1500, 260 + 330 * len(self.items)), 820)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        head = ("Similar frames side by side. Faces are zoomed in below each photo, so you can check eyes and "
+                "expressions." if len(self.items) > 1 else "Every face zoomed in, so you can check eyes and focus.")
+        if len(items) > 6:
+            head += f" Showing 6 of {len(items)}."
+        lay.addWidget(_label(head, "muted", wrap=True))
+        row = QHBoxLayout()
+        self.cols: dict[str, tuple[QLabel, QHBoxLayout, QLabel]] = {}
+        for it in self.items:
+            card = QFrame()
+            card.setObjectName("card")
+            col = QVBoxLayout(card)
+            col.setContentsMargins(10, 10, 10, 10)
+            pic = QLabel("Loading…")
+            pic.setAlignment(Qt.AlignCenter)
+            pic.setMinimumSize(280, 220)
+            pic.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            col.addWidget(pic, 1)
+            col.addWidget(_label(it.name + ("   ★ best" if it.best else ""), "h3"))
+            verdict = _label("", None)
+            col.addWidget(verdict)
+            why = _label("<br>".join(it.reasons[:3]) or it.checked, "muted", wrap=True)
+            why.setTextFormat(Qt.RichText)
+            col.addWidget(why)
+            faces = QHBoxLayout()
+            col.addLayout(faces)
+            btns = QHBoxLayout()
+            for key, text, obj in [(KEEP, "Keep", "keep"), (REJECT, "Reject", "reject")]:
+                b = QPushButton(text)
+                b.setObjectName(obj)
+                b.clicked.connect(lambda _=False, p=it.path, k=key: self._decide(p, k))
+                btns.addWidget(b)
+            col.addLayout(btns)
+            row.addWidget(card)
+            self.cols[it.path] = (pic, faces, verdict)
+            self._show_verdict(it)
+        lay.addLayout(row, 1)
+        close = QPushButton("Done")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, alignment=Qt.AlignRight)
+        self.sink = ThumbSink()
+        self.sink.loaded.connect(self._loaded, Qt.QueuedConnection)
+        self.images: dict[str, QImage] = {}
+        for it in self.items:
+            QThreadPool.globalInstance().start(DetailLoader(it.path, self.sink))
+
+    def _show_verdict(self, it: "Item"):
+        col = theme.VERDICT_COLOR.get(it.verdict, theme.ERROR)
+        self.cols[it.path][2].setText(f'<span style="color:{col}; font-weight:600">'
+                                      f'{theme.VERDICT_LABEL.get(it.verdict, it.verdict)}</span>')
+
+    def _decide(self, path: str, verdict: str):
+        self.decided.emit(path, verdict)
+        for it in self.items:
+            if it.path == path:
+                self._show_verdict(it)
+
+    def _loaded(self, path: str, img: QImage):
+        if path not in self.cols:
+            return
+        self.images[path] = img
+        pic, faces, _ = self.cols[path]
+        if img.isNull():
+            pic.setText("No preview")
+            return
+        self._fit(path)
+        for pm, note in face_crops(img, self.measurements.get(path, {}).get("faces") or []):
+            box = QVBoxLayout()
+            lab = QLabel()
+            lab.setPixmap(pm)
+            box.addWidget(lab)
+            box.addWidget(_label(note, "muted"))
+            faces.addLayout(box)
+        faces.addStretch()
+
+    def _fit(self, path: str):
+        pic = self.cols[path][0]
+        img = self.images.get(path)
+        if img is not None and not img.isNull():
+            pic.setPixmap(QPixmap.fromImage(img).scaled(pic.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for p in self.images:
+            self._fit(p)
 
 
 class QuestionDialog(QDialog):
@@ -745,6 +916,92 @@ class TeachDialog(QDialog):
         super().reject()
 
 
+def free_space_gb(folder: Path) -> float:
+    import shutil
+
+    try:
+        return shutil.disk_usage(folder).free / 1e9
+    except OSError:
+        return 1e9
+
+
+def space_needed_gb(n_photos: int) -> float:
+    """Cache, thumbnails and logs: about 0.15 MB a photo plus room to work."""
+    return n_photos * 0.15 / 1000 + 0.5
+
+
+class BackupDialog(QDialog):
+    """Asked before every run. The run starts only after the photographer ticks the box."""
+
+    def __init__(self, folder: Path, n: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} · Before we start")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+        lay.addWidget(_label("Do you have a backup of these photos?", "h2"))
+        lay.setSizeConstraint(QVBoxLayout.SetFixedSize)
+        lay.addWidget(_label(f"{folder}   ·   {n:,} photos", "muted"))
+        text = _label(
+            "PickPerfect never deletes a photo, even if the PC crashes: sorting and "
+            "arranging only move files, and every move can be undone. Still, a memory card or hard drive can "
+            "fail at any time, so keep a second copy of every shoot on another drive before you start.",
+            None, wrap=True)
+        text.setFixedWidth(520)
+        lay.addWidget(text)
+        self.ok = QCheckBox("Yes, I have a backup copy of these photos on another drive")
+        lay.addWidget(self.ok)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.go = QPushButton("Start culling")
+        self.go.setObjectName("primary")
+        self.go.setEnabled(False)
+        self.ok.toggled.connect(self.go.setEnabled)
+        self.go.clicked.connect(self.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(self.go)
+        lay.addLayout(btns)
+
+
+class HistoryDialog(QDialog):
+    """Everything PickPerfect did, for every shoot, newest first."""
+
+    def __init__(self, folder: Path | None = None, parent=None):
+        super().__init__(parent)
+        from ..history import describe, read_history
+
+        self.setWindowTitle(f"{APP_NAME} · History")
+        self.resize(860, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        entries = list(reversed(read_history(folder)))
+        lay.addWidget(_label(f"History of {folder.name}" if folder else "History of all shoots", "h2"))
+        if not entries:
+            lay.addWidget(_label("Nothing yet. Every cull, sort, arrange, rating, gallery and undo is listed here.",
+                                 "muted", wrap=True))
+        table = QTableWidget(len(entries), 3)
+        table.setHorizontalHeaderLabels(["When", "Shoot", "What happened"])
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setWordWrap(True)
+        for r, e in enumerate(entries):
+            when = e.get("when", "").replace("T", "  ")
+            for c, val in enumerate([when, e.get("shoot_name", ""), describe(e)]):
+                it = QTableWidgetItem(val)
+                it.setToolTip(e.get("shoot", "") if c == 1 else val)
+                table.setItem(r, c, it)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        lay.addWidget(table, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, alignment=Qt.AlignRight)
+
+
 class HomePage(QWidget):
     start = Signal(Path, str, str, bool)
 
@@ -763,11 +1020,17 @@ class HomePage(QWidget):
         head = QHBoxLayout()
         head.addWidget(title)
         head.addStretch()
+        hist = QPushButton("History")
+        hist.setToolTip("Everything PickPerfect did: every shoot, date, Keep / Review / Reject counts and every move.")
+        hist.clicked.connect(lambda: HistoryDialog(None, self).exec())
+        head.addWidget(hist)
         head.addWidget(teach)
         tag = _label("Finds blurry, shaky, closed-eye and duplicate photos, and picks the best of every burst. "
                      "Fully offline: your photos never leave this PC.", "muted", wrap=True)
         outer.addLayout(head)
         outer.addWidget(tag)
+        self.notice = _label("", "muted", wrap=True)
+        outer.addWidget(self.notice)
 
         self.drop = DropZone()
         self.drop.folder_chosen.connect(self.set_folder)
@@ -853,6 +1116,9 @@ class HomePage(QWidget):
             return
         try:
             n = undo_folders(self.folder)
+            from ..history import log_event
+
+            log_event(self.folder, "undo", files=n)
             QMessageBox.information(self, APP_NAME, f"Done. {n:,} files are back where they were.")
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Some files could not be moved back:\n{e}")
@@ -860,6 +1126,17 @@ class HomePage(QWidget):
 
     def _go(self):
         if not self.folder:
+            return
+        n = len(find_images(self.folder, self.recursive.isChecked()))
+        need, free = space_needed_gb(n), free_space_gb(self.folder)
+        if free < need:
+            if QMessageBox.warning(
+                    self, APP_NAME, f"The drive with this shoot is almost full: {free:.1f} GB free, and "
+                    f"PickPerfect needs about {need:.1f} GB for its working files (previews and analysis).\n\n"
+                    "Free some space first, or continue anyway?",
+                    QMessageBox.Cancel | QMessageBox.Ignore, QMessageBox.Cancel) != QMessageBox.Ignore:
+                return
+        if BackupDialog(self.folder, n, self).exec() != QDialog.Accepted:
             return
         strict = self.strict_group.checkedButton().property("key") if self.strict_group.checkedButton() else "normal"
         shoot = self.shoot.currentData()
@@ -935,6 +1212,7 @@ class ScanPage(QWidget):
 class DetailPanel(QFrame):
     decide = Signal(str)
     jump = Signal(str)
+    closer = Signal()
 
     def __init__(self):
         super().__init__()
@@ -962,7 +1240,11 @@ class DetailPanel(QFrame):
             b.clicked.connect(lambda _=False, k=key: self.decide.emit(k))
             btns.addWidget(b)
         lay.addLayout(btns)
-        self.hint = _label("Arrow keys to move  ·  P / R / X to decide", "muted")
+        self.closer_btn = QPushButton("Look closer  (C)")
+        self.closer_btn.setToolTip("Zoom into every face, and compare similar frames side by side.")
+        self.closer_btn.clicked.connect(self.closer.emit)
+        lay.addWidget(self.closer_btn)
+        self.hint = _label("Arrow keys to move  ·  P / R / X to decide  ·  C to look closer", "muted")
         lay.addWidget(self.hint)
 
     def show_item(self, it: "Item | None", pm: QPixmap | None, overridden: bool):
@@ -973,11 +1255,15 @@ class DetailPanel(QFrame):
             self.preview.clear()
             return
         self.name.setText(it.name)
+        self.closer_btn.setText("Compare similar frames  (C)" if it.group_size > 1 else "Zoom into faces  (C)")
         col = theme.VERDICT_COLOR.get(it.verdict, theme.ERROR)
         label = theme.VERDICT_LABEL.get(it.verdict, it.verdict)
         extra = "  (your choice)" if overridden else ""
+        star = (f'<br><span style="color:{theme.STAR or theme.ACCENT}; font-weight:600">★ Very important: {it.star}'
+                '</span>') if it.star else ""
+        settings = f'<br><span style="color:{theme.MUTED}">{it.settings}</span>' if it.settings else ""
         self.verdict.setText(f'<span style="color:{col}; font-weight:600; font-size:12pt">{label}</span>'
-                             f'<span style="color:{theme.MUTED}">{extra}</span>')
+                             f'<span style="color:{theme.MUTED}">{extra}</span>{star}{settings}')
         if it.error:
             plain = it.error.split(" [", 1)[0]
             self.reasons.setText(f'<span style="color:{theme.MUTED}">{plain}</span>')
@@ -1021,24 +1307,28 @@ class ResultsPage(QWidget):
         self.save_xmp.setToolTip("Writes star ratings and colour labels that Lightroom, Capture One, Bridge and darktable read.\n"
                                  "RAW: a small .xmp file next to the photo. JPG: inside the file's metadata (the picture is not changed).")
         self.save_xmp.clicked.connect(self._save_xmp)
-        self.move_btn = QPushButton("Sort into folders")
-        self.move_btn.setToolTip("Moves photos into 1_Keep, 2_Review and 3_Reject. Nothing is deleted, and it can be undone.")
-        self.move_btn.clicked.connect(self._move)
-        self.target_btn = QPushButton("Keep best…")
-        self.target_btn.setToolTip("Keep only the best N photos. Your own choices stay; the other good ones move to Review.")
-        self.target_btn.clicked.connect(self._target)
-        top.addWidget(self.target_btn)
         self.gallery_btn = QPushButton("Make client gallery")
         self.gallery_btn.setToolTip("Creates an offline gallery of your Keep photos that opens in any browser,\n"
-                                    "with favourites your client can send back. No internet or server needed.")
+                                    "⭐ highlights first, then by date, day and night. No internet needed.")
         self.gallery_btn.clicked.connect(self._gallery)
-        top.addWidget(self.gallery_btn)
-        self.arrange_btn = QPushButton("Arrange…")
-        self.arrange_btn.setToolTip("Put photos in order across all cameras, by moment and person, rename them,\n"
-                                    "and pick album photos. Nothing is copied, and it can be undone.")
+        self.arrange_btn = QPushButton("Arrange folders…")
+        self.arrange_btn.setToolTip("Date › Day / Night › Keep / Reject, an Important folder and one Videos folder.\n"
+                                    "Nothing is copied, and it can be undone.")
         self.arrange_btn.clicked.connect(self._arrange)
+        more = QToolButton()
+        more.setText("More  ▾")
+        more.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(more)
+        menu.addAction("Keep only the best N photos…", self._target)
+        menu.addAction("Shoot report (opens in your browser)", self._report)
+        menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
+        menu.addSeparator()
+        menu.addAction("Simple sort into 1_Keep / 2_Review / 3_Reject folders", self._move)
+        more.setMenu(menu)
+        self.more_btn = more
+        top.addWidget(more)
+        top.addWidget(self.gallery_btn)
         top.addWidget(self.arrange_btn)
-        top.addWidget(self.move_btn)
         top.addWidget(self.save_xmp)
         lay.addLayout(top)
 
@@ -1048,7 +1338,18 @@ class ResultsPage(QWidget):
         for _ in self._tab_keys:
             self.tabs.addTab("")
         self.tabs.currentChanged.connect(lambda i: self._set_filter(self._tab_keys[i]))
-        lay.addWidget(self.tabs)
+        tabs_row = QHBoxLayout()
+        tabs_row.addWidget(self.tabs)
+        self.why = _label("", "muted")
+        self.why.setToolTip("Why photos were rejected, most common first.")
+        tabs_row.addSpacing(16)
+        tabs_row.addWidget(self.why, 1)
+        self.rescue_btn = QPushButton("Rescue")
+        self.rescue_btn.setToolTip("When every frame of a burst was rejected, bring its best frame back to Keep,\n"
+                                   "so no moment is lost.")
+        self.rescue_btn.clicked.connect(self._rescue)
+        tabs_row.addWidget(self.rescue_btn)
+        lay.addLayout(tabs_row)
 
         body = QHBoxLayout()
         self.view = QListView()
@@ -1062,9 +1363,14 @@ class ResultsPage(QWidget):
         body.addWidget(self.view, 1)
         self.detail = DetailPanel()
         self.detail.decide.connect(self._decide)
+        self.detail.closer.connect(self._closer)
         body.addWidget(self.detail)
         lay.addLayout(body, 1)
 
+        a = QAction(self)
+        a.setShortcut(QKeySequence("C"))
+        a.triggered.connect(self._closer)
+        self.addAction(a)
         for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("X", REJECT), ("3", REJECT)]:
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
@@ -1083,7 +1389,10 @@ class ResultsPage(QWidget):
             items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group,
                               checked=checked_text(res.measurements.get(path, {})),
                               people=people_text(res.measurements.get(path, {})),
-                              taste=v.taste))
+                              taste=v.taste, star=v.star,
+                              settings=_settings(res.measurements.get(path, {}))))
+            if v.notes:
+                items[-1].checked = " ".join(v.notes)
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
         items.sort(key=lambda i: i.name.lower())
@@ -1105,6 +1414,15 @@ class ResultsPage(QWidget):
         self.tabs.setTabText(1, f"Keep  {c[KEEP]:,}")
         self.tabs.setTabText(2, f"Review  {c[REVIEW]:,}")
         self.tabs.setTabText(3, f"Reject  {c[REJECT]:,}")
+        if self.result:
+            from ..decide import rescue_candidates, why_summary
+
+            eff = {i.path: i.verdict for i in items if not i.error}
+            top = why_summary(self.result.verdicts, eff)[:5]
+            self.why.setText(("Rejected for: " + "  ·  ".join(f"{name} {n:,}" for name, n in top)) if top else "")
+            n = len(rescue_candidates(self.result.verdicts, eff))
+            self.rescue_btn.setText(f"Rescue {n:,}" if n else "Rescue")
+            self.rescue_btn.setEnabled(n > 0)
 
     def _set_filter(self, key: str):
         if self.model:
@@ -1132,14 +1450,7 @@ class ResultsPage(QWidget):
         it = self._current()
         if not it or it.error or not self.result:
             return
-        auto = self.result.verdicts[it.path].verdict
-        if verdict == auto:
-            self.overrides.pop(it.path, None)
-        else:
-            self.overrides[it.path] = verdict
-        overrides.save(self.result.folder, self.overrides)
-        self._learned_dirty = True
-        it.verdict = verdict
+        self._set_verdict(it, verdict)
         row = self.view.currentIndex().row()
         if self.model.filter != "all":
             self.model.set_filter(self.model.filter)
@@ -1152,12 +1463,80 @@ class ResultsPage(QWidget):
             self.view.setCurrentIndex(self.model.index(row))
         self._show(self.view.currentIndex())
 
+    def _set_verdict(self, it: Item, verdict: str):
+        """The photographer's own choice: saved at once, and learned from."""
+        auto = self.result.verdicts[it.path].verdict
+        if verdict == auto:
+            self.overrides.pop(it.path, None)
+        else:
+            self.overrides[it.path] = verdict
+        overrides.save(self.result.folder, self.overrides)
+        self._learned_dirty = True
+        self.target.pop(it.path, None)
+        it.verdict = verdict
+
+    def _closer(self):
+        it = self._current()
+        if not it or it.error or not self.result:
+            return
+        members = [it]
+        if it.group is not None and it.group_size > 1:
+            members = sorted([i for i in self.model.all if i.group == it.group and not i.error],
+                             key=lambda i: (not i.best, -self.result.verdicts[i.path].score))
+        d = CloserDialog(members, self.result.measurements, self)
+
+        def decided(path, verdict):
+            for i in members:
+                if i.path == path:
+                    self._set_verdict(i, verdict)
+            self.model.set_filter(self.model.filter)
+            self._update_counts()
+
+        d.decided.connect(decided)
+        d.exec()
+        self._show(self.view.currentIndex())
+
+    def _report(self):
+        if not self.result:
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        from ..report import write_shoot_report
+
+        try:
+            out = write_shoot_report(self.result, self.effective(), self.kind)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not write the report:\n{e}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out)))
+
+    def _rescue(self):
+        if not self.result:
+            return
+        from ..decide import rescue_candidates
+
+        eff = {i.path: i.verdict for i in self.model.all if not i.error}
+        picks = rescue_candidates(self.result.verdicts, eff)
+        if not picks:
+            return
+        for it in self.model.all:
+            if it.path in picks:
+                it.verdict = KEEP
+                self.target[it.path] = KEEP      # not your choice, so not learned from
+        self.model.set_filter(self.model.filter)
+        self._update_counts()
+        QMessageBox.information(self, APP_NAME, f"Brought back {len(picks):,} photos to Keep: the best frame of each "
+                                "moment where every frame had been rejected. Check them in the Keep tab.")
+
     def learn_from_changes(self):
         """Your own changes become teaching examples; retrain when there are enough."""
         if not self.result or not getattr(self, "_learned_dirty", False):
-            return
+            return 0
         from .. import style
+        from ..history import log_event
 
+        n = 0
         try:
             n = style.learn_from_overrides(self.result.folder, self.result.measurements, self.overrides)
             if n:
@@ -1167,6 +1546,9 @@ class ResultsPage(QWidget):
         except Exception:
             traceback.print_exc()
         self._learned_dirty = False
+        if n:
+            log_event(self.result.folder, "learn", changes=n)
+        return n
 
     def effective(self) -> dict[str, str]:
         return {**self.target, **self.overrides}
@@ -1196,6 +1578,9 @@ class ResultsPage(QWidget):
             return
         try:
             n = apply_xmp(self.result, "lightroom", self.effective())   # one small .xmp per photo
+            from ..history import log_event
+
+            log_event(self.result.folder, "ratings", photos=n)
             QMessageBox.information(
                 self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, "
                 "Reject = rejected flag, red.\n\nNew import: Lightroom shows them straight away.\n"
@@ -1229,13 +1614,21 @@ class ResultsPage(QWidget):
         dlg.setMinimumDuration(0)
         dlg.setWindowModality(Qt.WindowModal)
         self._gthread = QThread()
-        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery")
+        from ..layout import gallery_order
+
+        night = int(QSettings(ORG, APP_NAME).value("arrange/night_from", 18))
+        ordered, heads = gallery_order([str(p) for p in keeps], self.result.measurements, self.result.verdicts, night)
+        keeps = [Path(p) for p in ordered]
+        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery", heads)
         self._gworker.moveToThread(self._gthread)
         self._gthread.started.connect(self._gworker.run)
         self._gworker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
 
         def done(index):
             dlg.close()
+            from ..history import log_event
+
+            log_event(self.result.folder, "gallery", photos=len(keeps), where=str(out))
             QMessageBox.information(self, APP_NAME, f"Gallery ready with {len(keeps):,} photos:\n{out}\n\n"
                                     "Send the whole folder (for example as a ZIP or on a USB stick). "
                                     "Your client opens index.html.")
@@ -1259,6 +1652,9 @@ class ResultsPage(QWidget):
         mapping: dict[str, str] = {}
         try:
             mapping = apply_folders(self.result, self.effective())   # also points the result at the new paths
+            from ..history import log_event
+
+            log_event(self.result.folder, "sort", moved=len(mapping))
             QMessageBox.information(self, APP_NAME, "Done. Your photos are now sorted into folders.\n\n"
                                     "To undo, open this shoot again and press \"Put photos back\".")
         except OSError as e:
@@ -1317,6 +1713,7 @@ class MainWindow(QMainWindow):
         self.worker: ScanWorker | None = None
 
     def start_scan(self, folder: Path, shoot: str, strictness: str, recursive: bool):
+        self._t0 = time.monotonic()
         self.scan_page.begin(folder)
         self.stack.setCurrentWidget(self.scan_page)
         self.thread = QThread()
@@ -1331,7 +1728,11 @@ class MainWindow(QMainWindow):
         self.thread.start()
 
     def _back_home(self):
-        self.results.learn_from_changes()
+        n = self.results.learn_from_changes()
+        self.home.notice.setText(f"✓ Learned from {n:,} of your changes: the next shoot will be culled more your way."
+                                 if n else "")
+        if self.home.folder:
+            self.home.set_folder(self.home.folder)
         self.stack.setCurrentWidget(self.home)
 
     def _cancel(self):
@@ -1340,6 +1741,20 @@ class MainWindow(QMainWindow):
 
     def _done(self, res: ScanResult):
         self.results.kind = self.worker.shoot if self.worker else "wedding"
+        try:
+            from ..history import log_event, photo_dates
+
+            c = {k: sum(1 for v in res.verdicts.values() if v.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+            first, last = photo_dates(res.measurements)
+            log_event(res.folder, "cull", photos=len(res.verdicts) + len(res.errors), keep=c[KEEP],
+                      review=c[REVIEW], reject=c[REJECT], unreadable=len(res.errors),
+                      important=sum(1 for v in res.verdicts.values() if v.star),
+                      photos_from=first, photos_to=last, complete=res.complete,
+                      shoot_type=self.worker.shoot if self.worker else None,
+                      strictness=self.worker.strictness if self.worker else None,
+                      seconds=round(time.monotonic() - self._t0) if getattr(self, "_t0", None) else None)
+        except Exception:
+            traceback.print_exc()
         self.results.load(res)
         self.stack.setCurrentWidget(self.results)
 
@@ -1400,26 +1815,41 @@ def selftest(folder: Path, out: Path) -> int:
     except Exception as ex:
         summary["text_model"] = f"{type(ex).__name__}: {ex}"
     summary["identity_faces"] = sum(1 for m in res.measurements.values() for f in m.get("faces") or [] if f.get("identity"))
-    try:   # arrange: rename in place with album links, then put everything back
-        from .. import arrange
+    try:   # arrange: Date > Day/Night > Keep/Reject with renaming, then put everything back
+        from .. import layout
         from ..scan import undo_folders
 
         before = sorted(p.name for p in folder.iterdir())
-        opts = arrange.Options(which="all", prefix="Test", album=1, people_folders=True)
-        plan = arrange.make_plan(folder, res.measurements, res.verdicts, {}, opts, "wedding")
-        done = arrange.apply_plan(plan, opts)
-        renamed = sorted(p.name for p in folder.iterdir())
+        opts = layout.LayoutOptions(rename=True, prefix="Test")
+        plan = layout.make_layout(folder, res.measurements, res.verdicts, {}, opts)
+        done = layout.apply_layout(plan, opts)
+        arranged = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()
+                          and ".pickperfect" not in p.parts)
         undone = undo_folders(folder)
         after = sorted(p.name for p in folder.iterdir())
-        summary["arrange"] = ("ok" if after == before and done.moved == len(plan.order) and done.linked >= 1
-                              and undone >= done.moved else f"before={before} renamed={renamed} after={after} "
-                              f"moved={done.moved} linked={done.linked} {done.link_error} undone={undone}")
+        summary["arrange"] = ("ok" if after == before and done.moved == len(plan.dest) and undone >= done.moved
+                              else f"before={before} arranged={arranged} after={after} moved={done.moved} "
+                              f"undone={undone}")
     except Exception as ex:
         summary["arrange"] = f"{type(ex).__name__}: {ex}"
+    try:   # HEIC / HEIF from phones and Canon HIF need libheif inside the frozen app
+        import pi_heif
+
+        pi_heif.register_heif_opener()
+        summary["heic"] = "ok" if pi_heif.libheif_version() else "no libheif"
+    except Exception as ex:
+        summary["heic"] = f"{type(ex).__name__}: {ex}"
+    try:
+        from ..report import write_shoot_report
+
+        summary["report"] = "ok" if write_shoot_report(res).stat().st_size > 1000 else "empty"
+    except Exception as ex:
+        summary["report"] = f"{type(ex).__name__}: {ex}"
     out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
     ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
           and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
-          and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok")
+          and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok"
+          and summary["heic"] == "ok" and summary["report"] == "ok")
     return 0 if ok else 1
 
 
@@ -1459,7 +1889,11 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG)
     app.setStyle("Fusion")
-    app.setStyleSheet(theme.STYLE)
+    theme.apply(app)   # light or dark, following Windows
+    try:
+        app.styleHints().colorSchemeChanged.connect(lambda _s: theme.apply(app))
+    except Exception:
+        pass
     w = MainWindow()
     w.show()
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():

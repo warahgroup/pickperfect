@@ -56,6 +56,39 @@ def _set_field(text: str, name: str, value: str) -> str:
     return out
 
 
+IMPORTANT_KEYWORD = "⭐ Important"
+_DC = "http://purl.org/dc/elements/1.1/"
+
+
+def set_keyword(text: str, keyword: str, on: bool) -> str:
+    """Add or remove one keyword (dc:subject) and leave every other keyword alone."""
+    kw = escape(keyword)
+    li = re.compile(rf"\s*<rdf:li>{re.escape(kw)}</rdf:li>")
+    present = bool(li.search(text))
+    if on == present:
+        return text
+    if not on:
+        text = li.sub("", text, count=1)
+        return re.sub(r"\s*<dc:subject>\s*<rdf:Bag>\s*</rdf:Bag>\s*</dc:subject>", "", text)
+    bag = re.search(r"<dc:subject>\s*<rdf:Bag>", text)
+    if bag:
+        return text[:bag.end()] + f"\n      <rdf:li>{kw}</rdf:li>" + text[bag.end():]
+    m = re.search(r"<rdf:Description\b[^>]*?(/?)>", text, re.S)
+    if not m:
+        raise ValueError("no rdf:Description in XMP")
+    head = text[m.start():m.end() - (2 if m.group(1) else 1)]
+    if "xmlns:dc=" not in text:
+        head += f' xmlns:dc="{_DC}"'
+    block = f"\n    <dc:subject>\n     <rdf:Bag>\n      <rdf:li>{kw}</rdf:li>\n     </rdf:Bag>\n    </dc:subject>"
+    tail = "\n   </rdf:Description>" if m.group(1) else ""
+    return text[:m.start()] + head + ">" + block + tail + text[m.end():]
+
+
+def read_keywords(text: str) -> list[str]:
+    bag = re.search(r"<dc:subject>\s*<rdf:Bag>(.*?)</rdf:Bag>", text, re.S)
+    return re.findall(r"<rdf:li>([^<]*)</rdf:li>", bag.group(1)) if bag else []
+
+
 def _atomic_write(path: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".pickperfect-", suffix=".xmp", dir=path.parent)
     try:
@@ -68,7 +101,8 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def write_rating(image: Path, rating: int, label: str, style: str = "lightroom") -> list[Path]:
+def write_rating(image: Path, rating: int, label: str, style: str = "lightroom",
+                 important: bool | None = None) -> list[Path]:
     written = []
     for sc in sidecar_paths(image, style):
         if sc.exists():
@@ -77,6 +111,8 @@ def write_rating(image: Path, rating: int, label: str, style: str = "lightroom")
             text = _set_field(text, "Label", label)
         else:
             text = TEMPLATE.format(rating=rating, label=escape(label))
+        if important is not None:
+            text = set_keyword(text, IMPORTANT_KEYWORD, important)
         _atomic_write(sc, text)
         written.append(sc)
     return written
@@ -123,16 +159,20 @@ def _segments(data: bytes) -> tuple[list[tuple[int, int, int]], int]:
     raise ValueError("damaged JPEG: no picture data")
 
 
-def write_jpeg_rating(image: Path, rating: int, label: str) -> None:
+def write_jpeg_rating(image: Path, rating: int, label: str, important: bool | None = None) -> None:
     data = image.read_bytes()
     segs, _ = _segments(data)
     xmp_seg = next(((s, e) for m, s, e in segs if m == 0xE1 and data[s + 4:s + 4 + len(_XMP_SIG)] == _XMP_SIG), None)
     if xmp_seg:
         old = data[xmp_seg[0] + 4 + len(_XMP_SIG):xmp_seg[1]].decode("utf-8", errors="replace")
         text = _set_field(_set_field(old, "Rating", str(rating)), "Label", label)
+        if important is not None:
+            text = set_keyword(text, IMPORTANT_KEYWORD, important)
         start, end = xmp_seg
     else:
         text = TEMPLATE.format(rating=rating, label=escape(label))
+        if important is not None:
+            text = set_keyword(text, IMPORTANT_KEYWORD, important)
         # after the APP0 (JFIF) and APP1 (Exif) blocks at the top, where readers expect it
         start = 2
         for m, s, e in segs:

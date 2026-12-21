@@ -514,15 +514,17 @@ def apply_xmp(result: ScanResult, style: str = "lightroom", overrides: dict[str,
     try:
         for path in result.verdicts:
             v = final_verdict(result, path, overrides)
+            star = bool(getattr(result.verdicts[path], "star", None)) and v != REJECT
             p = Path(path)
             if p.suffix.lower() in xmp.JPEG_EXTS:
-                xmp.write_jpeg_rating(p, RATING[v], LABEL[v])
+                xmp.write_jpeg_rating(p, RATING[v], LABEL[v], star)
                 cache.refresh(p)   # same picture: keep its analysis
                 for sc in xmp.sidecar_paths(p, "both"):
                     if sc.exists():   # a sidecar someone already made stays in step
-                        xmp.write_rating(p, RATING[v], LABEL[v], "lightroom" if sc == p.with_suffix(".xmp") else "darktable")
+                        xmp.write_rating(p, RATING[v], LABEL[v], "lightroom" if sc == p.with_suffix(".xmp") else "darktable",
+                                         star)
             else:
-                xmp.write_rating(p, RATING[v], LABEL[v], style)
+                xmp.write_rating(p, RATING[v], LABEL[v], style, star)
             n += 1
     finally:
         cache.close()
@@ -662,6 +664,18 @@ def apply_folders(result: ScanResult, overrides: dict[str, str] | None = None) -
     return mapping
 
 
+def drop_link(p: Path) -> bool:
+    """Remove a hard link PickPerfect made, but only while the photo still has
+    another name on disk: the last copy of a photo is never removed."""
+    try:
+        if p.is_file() and not p.is_symlink() and p.stat().st_nlink > 1:
+            p.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def undo_folders(folder: Path | str) -> int:
     """Put every photo back where it was before sorting and arranging, and
     remove the link folders. Works through the log newest first."""
@@ -673,10 +687,7 @@ def undo_folders(folder: Path | str) -> int:
     back: list[tuple[str, str]] = []
     for it in reversed(items):
         if it[0] == "link":
-            try:
-                Path(it[1]).unlink(missing_ok=True)
-            except OSError:
-                pass
+            drop_link(Path(it[1]))
         elif it[0] == "dir":
             d = Path(it[1])
             (d / ".pickperfect-links").unlink(missing_ok=True)
