@@ -65,12 +65,28 @@ class ScanWorker(QObject):
 
 
 class Item:
-    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste")
+    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked")
 
-    def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None):
+    def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
+                 checked=""):
         self.path, self.name, self.verdict, self.reasons = path, name, verdict, reasons
         self.group, self.group_size, self.best, self.error = group, group_size, best, error
         self.taste = taste
+        self.checked = checked    # what was checked and found fine, in words
+
+
+def checked_text(m: dict) -> str:
+    """Say only what was really checked: never "eyes open" on a photo with no people."""
+    from ..decide import _main_faces
+
+    faces = _main_faces(m)
+    if faces:
+        n = len(faces)
+        return f"Sharp, well exposed, eyes open on {'the face' if n == 1 else f'all {n} faces'}."
+    subj = m.get("subject")
+    if subj and subj.get("label"):
+        return f"Sharp and well exposed. No faces; the main subject ({subj['label']}) is in focus."
+    return "Sharp and well exposed. No faces in this photo."
 
 
 class ThumbLoader(QRunnable):
@@ -954,7 +970,7 @@ class DetailPanel(QFrame):
         elif it.reasons:
             self.reasons.setText("<br>".join(f"• {r}" for r in it.reasons))
         else:
-            self.reasons.setText(f'<span style="color:{theme.MUTED}">Sharp, eyes open, well exposed.</span>')
+            self.reasons.setText(f'<span style="color:{theme.MUTED}">{it.checked or "No problems found."}</span>')
         if it.taste is not None and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Matches your style: '
                                  f'{it.taste:.0%}</span>')
@@ -1049,6 +1065,7 @@ class ResultsPage(QWidget):
         for path, v in res.verdicts.items():
             verdict = self.overrides.get(path, v.verdict)
             items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group,
+                              checked=checked_text(res.measurements.get(path, {})),
                               taste=v.taste))
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))

@@ -104,3 +104,33 @@ def test_stop_works_while_a_file_is_frozen(tmp_path, monkeypatch):
     t = time.monotonic()
     scan_mod.scan(tmp_path, get_preset("general"), workers=2, cancel=lambda: time.monotonic() - t > 5)
     assert time.monotonic() - t < 30
+
+
+def test_low_memory_failures_are_retried_not_marked_unreadable(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+
+    from pickperfect import scan as scan_mod
+    from pickperfect.presets import get_preset
+
+    shoot, marks = tmp_path / "shoot", tmp_path / "marks"
+    shoot.mkdir()
+    marks.mkdir()
+    rng = np.random.default_rng(1)
+    for i in range(3):
+        cv2.imwrite(str(shoot / f"p{i}.jpg"), (rng.random((200, 300, 3)) * 255).astype("uint8"))
+    monkeypatch.setenv("PICKPERFECT_TEST_OOM_DIR", str(marks))
+    res = scan_mod.scan(shoot, get_preset("general"), workers=2)
+    assert not res.errors and len(res.measurements) == 3
+
+
+def test_helpers_limited_by_free_memory(monkeypatch):
+    from pickperfect import scan as scan_mod
+
+    monkeypatch.setattr(scan_mod.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(scan_mod, "available_memory_gb", lambda: 7.5)
+    assert scan_mod.default_workers() == 2
+    monkeypatch.setattr(scan_mod, "available_memory_gb", lambda: 1.0)
+    assert scan_mod.default_workers() == 1
+    monkeypatch.setattr(scan_mod, "available_memory_gb", lambda: 64.0)
+    assert scan_mod.default_workers() == scan_mod.MAX_WORKERS

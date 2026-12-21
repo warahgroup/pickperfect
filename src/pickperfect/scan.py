@@ -119,6 +119,10 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     hang = os.environ.get("PICKPERFECT_TEST_FREEZE")   # tests only: pretend this file freezes the reader
     if hang and Path(path).name == hang:
         time.sleep(3600)
+    oom = os.environ.get("PICKPERFECT_TEST_OOM_DIR")    # tests only: first try of each file runs out of memory
+    if oom and not (Path(oom) / Path(path).name).exists():
+        (Path(oom) / Path(path).name).write_text("x")
+        raise MemoryError("bad allocation")
     t0 = time.perf_counter()
     img = load_for_analysis(path)
     if thumb:
@@ -230,7 +234,7 @@ def scan(
         progress(done, len(files), "cached")
 
     if todo:
-        workers = workers or max(1, (os.cpu_count() or 2) - 1)
+        workers = workers or default_workers()
         tp = (lambda p: str(thumb_path(folder, p))) if thumbnails else (lambda p: None)
         retry: list[str] = []
         if workers == 1:
@@ -249,6 +253,7 @@ def scan(
             pending = set(futs)
             last = time.monotonic()
             stopped = False
+            low_mem: list[str] = []
             try:
                 while pending:
                     if cancel and cancel():
@@ -274,12 +279,47 @@ def scan(
                             continue
                         except Exception as e:  # a broken file must not stop the shoot
                             data, err = None, f"{type(e).__name__}: {e}"
+                        if err and _low_memory(err):
+                            low_mem.append(key)     # not the file's fault: try again with fewer helpers
+                            continue
                         done += 1
                         _store(key, data, err, measurements, errors, cache)
                         if progress:
                             progress(done, len(files), key)
             finally:
                 _kill_pool(ex)   # never wait for a frozen helper, and Stop works at once
+            if low_mem and not stopped:
+                # one helper, loaded once, does these one after the other
+                ex = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+                try:
+                    futs1 = {ex.submit(measure_one, k, tp(Path(k))): k for k in low_mem}
+                    pending1, last = set(futs1), time.monotonic()
+                    while pending1:
+                        if cancel and cancel():
+                            stopped = True
+                            break
+                        fin, pending1 = wait(pending1, timeout=1.0, return_when=FIRST_COMPLETED)
+                        if not fin:
+                            if time.monotonic() - last > STALL_SECONDS:
+                                retry += [futs1[f] for f in pending1]
+                                pending1 = set()
+                            continue
+                        last = time.monotonic()
+                        for f in fin:
+                            key = futs1[f]
+                            try:
+                                data, err = f.result(), None
+                            except BrokenProcessPool:
+                                retry.append(key)
+                                continue
+                            except Exception as e:
+                                data, err = None, f"{type(e).__name__}: {e}"
+                            done += 1
+                            _store(key, data, err, measurements, errors, cache)
+                            if progress:
+                                progress(done, len(files), key)
+                finally:
+                    _kill_pool(ex)
             for key in ([] if stopped else retry):
                 if cancel and cancel():
                     break
@@ -299,6 +339,52 @@ def scan(
         reason_model = ReasonModel.load()
     verdicts = decide_all(measurements, preset, style_model, reason_model)
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
+
+
+WORKER_GB = 2.0              # memory one helper needs with all the AI models loaded (measured ~1.8 GB)
+KEEP_FREE_GB = 2.0           # left for Windows and other apps
+MAX_WORKERS = 6              # more helpers only fight over the same GPU and disk
+
+
+def available_memory_gb() -> float | None:
+    """Free memory right now (RAM the system can give us), or None if unknown."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Mem(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            m = _Mem()
+            m.dwLength = ctypes.sizeof(_Mem)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return m.ullAvailPhys / 2**30
+            return None
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 2**20
+    except Exception:
+        return None
+    return None
+
+
+def default_workers() -> int:
+    """How many helpers to run: limited by free memory first, then CPU cores.
+    Each helper loads its own copy of the AI models."""
+    by_cpu = max(1, (os.cpu_count() or 2) - 1)
+    mem = available_memory_gb()
+    by_mem = max(1, int((mem - KEEP_FREE_GB) // WORKER_GB)) if mem is not None else 2
+    return max(1, min(by_cpu, by_mem, MAX_WORKERS))
+
+
+def _low_memory(err: str | None) -> bool:
+    e = (err or "").lower()
+    return "memory" in e or "bad_alloc" in e or "bad allocation" in e
 
 
 STALL_SECONDS = 300          # no photo finished for this long: a helper is frozen

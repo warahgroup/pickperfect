@@ -262,7 +262,9 @@ def analyse_examples(
     done = len(jobs) - len(todo)
     if progress:
         progress(done, len(jobs))
-    workers = workers or max(1, (os.cpu_count() or 2) - 1)
+    from .scan import default_workers
+
+    workers = workers or default_workers()   # by free memory: each helper loads the AI models
     labels = {str(p): label for p, label in todo}
     if todo:
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as ex:
