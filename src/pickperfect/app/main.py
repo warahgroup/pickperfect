@@ -879,8 +879,17 @@ class ScanPage(QWidget):
         self.bar.setRange(0, max(total, 1))
         self.bar.setValue(done)
         if self._first is None:
+            # the first call reports photos already done; the AI loads before the next one
+            self._first, self._t0 = done, None
+            self.info.setText(f"{done:,} of {total:,} photos   ·   loading the AI models (about a minute)…")
+            return
+        if self._t0 is None:
+            # time left is measured from the first new photo, after loading, so it is not wildly off
             self._first, self._t0 = done, time.monotonic()
-            self.info.setText(f"{done:,} of {total:,} photos")
+            self.info.setText(f"{done:,} of {total:,} photos   ·   working out the time left…")
+            return
+        if done - self._first < 3:
+            self.info.setText(f"{done:,} of {total:,} photos   ·   working out the time left…")
             return
         rate = (done - self._first) / max(time.monotonic() - self._t0, 1e-3)
         left = (total - done) / rate if rate > 0 else 0

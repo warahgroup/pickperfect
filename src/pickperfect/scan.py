@@ -9,7 +9,7 @@ import os
 import shutil
 import sqlite3
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +116,9 @@ def _worker_streams() -> None:
 def measure_one(path: str, thumb: str | None = None) -> dict:
     """Runs in a worker process. Returns a plain dict so it pickles cheaply."""
     _worker_streams()
+    hang = os.environ.get("PICKPERFECT_TEST_FREEZE")   # tests only: pretend this file freezes the reader
+    if hang and Path(path).name == hang:
+        time.sleep(3600)
     t0 = time.perf_counter()
     img = load_for_analysis(path)
     if thumb:
@@ -241,31 +244,46 @@ def scan(
                 if progress:
                     progress(done, len(files), key)
         else:
-            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as ex:
-                futs = {ex.submit(measure_one, str(p), tp(p)): str(p) for p in todo}
-                for f in as_completed(futs):
+            ex = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+            futs = {ex.submit(measure_one, str(p), tp(p)): str(p) for p in todo}
+            pending = set(futs)
+            last = time.monotonic()
+            stopped = False
+            try:
+                while pending:
                     if cancel and cancel():
-                        for other in futs:
-                            other.cancel()
+                        stopped = True
                         break
-                    key = futs[f]
-                    try:
-                        data, err = f.result(), None
-                    except BrokenProcessPool:
-                        # A file crashed a worker (rare, inside LibRaw). Every
-                        # pending job fails with it; retry them one by one below.
-                        retry.append(key)
+                    finished, pending = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                    if not finished:
+                        if time.monotonic() - last > STALL_SECONDS:
+                            # nothing finished for minutes: a file froze a helper. Stop the
+                            # helpers and do what is left one by one, each with a time limit.
+                            retry += [futs[f] for f in pending]
+                            pending = set()
                         continue
-                    except Exception as e:  # a broken file must not stop the shoot
-                        data, err = None, f"{type(e).__name__}: {e}"
-                    done += 1
-                    _store(key, data, err, measurements, errors, cache)
-                    if progress:
-                        progress(done, len(files), key)
-            for key in retry:
+                    last = time.monotonic()
+                    for f in finished:
+                        key = futs[f]
+                        try:
+                            data, err = f.result(), None
+                        except BrokenProcessPool:
+                            # A file crashed a worker (rare, inside LibRaw). Every
+                            # pending job fails with it; retry them one by one below.
+                            retry.append(key)
+                            continue
+                        except Exception as e:  # a broken file must not stop the shoot
+                            data, err = None, f"{type(e).__name__}: {e}"
+                        done += 1
+                        _store(key, data, err, measurements, errors, cache)
+                        if progress:
+                            progress(done, len(files), key)
+            finally:
+                _kill_pool(ex)   # never wait for a frozen helper, and Stop works at once
+            for key in ([] if stopped else retry):
                 if cancel and cancel():
                     break
-                data, err = _isolated(key, tp(Path(key)))
+                data, err = _isolated(key, tp(Path(key)), cancel=cancel)
                 done += 1
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
@@ -283,15 +301,61 @@ def scan(
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
 
 
-def _isolated(path: str, thumb: str | None):
-    """Measure one file in its own process so a crash only loses that file."""
+STALL_SECONDS = 300          # no photo finished for this long: a helper is frozen
+ISOLATED_SECONDS = 300       # time limit for one photo retried on its own (includes loading the AI)
+
+
+def _kill_pool(ex: ProcessPoolExecutor) -> None:
+    procs = list((getattr(ex, "_processes", None) or {}).values())
+    ex.shutdown(wait=False, cancel_futures=True)
+    for p in procs:
+        try:
+            if p.is_alive():
+                p.terminate()
+        except Exception:
+            pass
+    for p in procs:
+        try:
+            p.join(5)
+        except Exception:
+            pass
+
+
+def _isolated_main(q, path: str, thumb: str | None) -> None:
     try:
-        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as ex:
-            return ex.submit(measure_one, path, thumb).result(timeout=300), None
-    except BrokenProcessPool:
-        return None, "This file crashed the RAW reader; it may be damaged."
+        q.put(("ok", measure_one(path, thumb)))
     except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
+        q.put(("err", f"{type(e).__name__}: {e}"))
+
+
+def _isolated(path: str, thumb: str | None, timeout: float | None = None,
+              cancel: Callable[[], bool] | None = None):
+    """Measure one file in its own process, with a time limit, so a file that
+    crashes or freezes the RAW reader only loses that file."""
+    import queue as _queue
+
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_isolated_main, args=(q, path, thumb), daemon=True)
+    proc.start()
+    deadline = time.monotonic() + (timeout or ISOLATED_SECONDS)
+    try:
+        while True:
+            try:
+                kind, value = q.get(timeout=1.0)
+                return (value, None) if kind == "ok" else (None, value)
+            except _queue.Empty:
+                pass
+            if cancel and cancel():
+                return None, "Stopped."
+            if not proc.is_alive():
+                return None, "This file crashed the RAW reader; it may be damaged."
+            if time.monotonic() > deadline:
+                return None, "This file took too long to read; it may be damaged."
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+        proc.join(5)
 
 
 def _safe(fn, *args):

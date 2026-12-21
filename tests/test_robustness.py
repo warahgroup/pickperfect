@@ -65,3 +65,42 @@ def test_folders_mode_moves_and_never_skips_same_names(tmp_path):
     assert (tmp_path / "1_Keep" / "IMG_0001.jpg").read_bytes() == b"other card"
     undo_folders(tmp_path)
     assert a.exists() and (tmp_path / "IMG_0001.xmp").exists()
+
+
+def test_a_frozen_file_does_not_stop_the_shoot(tmp_path, monkeypatch):
+    """A file that freezes the reader is given up on; every other photo is analysed."""
+    import time
+
+    import cv2
+    import numpy as np
+
+    from pickperfect import scan as scan_mod
+    from pickperfect.presets import get_preset
+
+    rng = np.random.default_rng(0)
+    for i in range(4):
+        cv2.imwrite(str(tmp_path / f"p{i}.jpg"), (rng.random((300, 400, 3)) * 255).astype("uint8"))
+    monkeypatch.setenv("PICKPERFECT_TEST_FREEZE", "p2.jpg")
+    monkeypatch.setattr(scan_mod, "STALL_SECONDS", 20)
+    monkeypatch.setattr(scan_mod, "ISOLATED_SECONDS", 20)
+    t = time.monotonic()
+    res = scan_mod.scan(tmp_path, get_preset("general"), workers=2)
+    assert time.monotonic() - t < 200
+    assert len(res.measurements) == 3
+    assert "too long" in res.errors[str(tmp_path / "p2.jpg")]
+
+
+def test_stop_works_while_a_file_is_frozen(tmp_path, monkeypatch):
+    import time
+
+    import cv2
+    import numpy as np
+
+    from pickperfect import scan as scan_mod
+    from pickperfect.presets import get_preset
+
+    cv2.imwrite(str(tmp_path / "p0.jpg"), np.zeros((100, 100, 3), "uint8"))
+    monkeypatch.setenv("PICKPERFECT_TEST_FREEZE", "p0.jpg")
+    t = time.monotonic()
+    scan_mod.scan(tmp_path, get_preset("general"), workers=2, cancel=lambda: time.monotonic() - t > 5)
+    assert time.monotonic() - t < 30
