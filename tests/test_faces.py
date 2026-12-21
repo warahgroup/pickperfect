@@ -35,7 +35,7 @@ def test_small_background_face_with_closed_eyes_is_only_review():
     ms["bg"] = _m([_face(), _face(closed=True, w=0.02, rel=0.05)])
     v = decide_all(ms, get_preset("wedding"))["bg"]
     assert v.verdict == REVIEW
-    assert "face 2 of 2" in v.reasons[0]
+    assert "small in the frame" in v.reasons[0]
 
 
 def test_soft_face_on_sharp_background_is_rejected():
@@ -124,5 +124,5 @@ def test_bright_backdrop_is_fine_when_faces_are_well_exposed():
         ms[k]["capture_time"] = f"2026-01-01T10:0{i}:00"
     v = decide_all(ms, get_preset("wedding"))
     assert v["/a.jpg"].verdict == KEEP
-    assert v["/b.jpg"].verdict == REVIEW and "overexposed faces" in v["/b.jpg"].reasons[0]
-    assert v["/c.jpg"].verdict == REVIEW and "dark" in v["/c.jpg"].reasons[0]
+    assert v["/b.jpg"].verdict == REVIEW and "Overexposed skin" in v["/b.jpg"].reasons[0]
+    assert v["/c.jpg"].verdict == REVIEW and "Underexposed" in v["/c.jpg"].reasons[0]

@@ -28,8 +28,40 @@ class TechnicalResult:
     noise: float              # estimated sensor noise, 8-bit levels
     sharp_region: tuple[float, float, float, float]  # x, y, w, h (0..1) of the sharpest tiles' box
 
+    tilt_deg: float = 0.0     # how far strong straight lines are from level / upright
+    tilt_strength: float = 0.0  # how much of the frame those lines cover (0 = no clear lines)
+
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+def measure_tilt(gray: np.ndarray) -> tuple[float, float]:
+    """Tilt of the frame from its long straight lines (horizon, walls, door
+    frames, stage edges). Returns (degrees, strength)."""
+    h, w = gray.shape
+    s = 1024 / max(h, w)
+    small = cv2.resize(gray, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else gray
+    edges = cv2.Canny(cv2.GaussianBlur(small, (0, 0), 1.5), 60, 160)
+    sh, sw = small.shape
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 720, threshold=80, minLineLength=int(0.25 * max(sh, sw)), maxLineGap=6)
+    if lines is None:
+        return 0.0, 0.0
+    devs, weights = [], []
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
+        ang = np.degrees(np.arctan2(y2 - y1, x2 - x1))
+        ang = (ang + 90) % 180 - 90                 # -90..90
+        dev = ang if abs(ang) <= 45 else (ang - 90 if ang > 0 else ang + 90)   # from level or upright
+        if abs(dev) <= 12:
+            devs.append(dev)
+            weights.append(np.hypot(x2 - x1, y2 - y1))
+    if not devs:
+        return 0.0, 0.0
+    devs, weights = np.array(devs), np.array(weights)
+    order = np.argsort(devs)
+    cum = np.cumsum(weights[order])
+    median = float(devs[order][np.searchsorted(cum, cum[-1] / 2)])
+    agree = weights[np.abs(devs - median) <= 1.0].sum()
+    return round(median, 2), round(float(agree / max(sh, sw)), 3)
 
 
 _IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
@@ -187,6 +219,7 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
     # Blown highlights = pure white with no detail left (all three channels clipped).
     # One clipped channel is only a strong colour (red saree, yellow flowers), not overexposure.
     hi = float((bgr.min(axis=2) >= 248).mean())
+    tilt = measure_tilt(gray)
     lo = float((gray <= 4).mean())
 
     return TechnicalResult(
@@ -198,6 +231,8 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
         highlights_clipped=round(hi, 4),
         shadows_clipped=round(lo, 4),
         mean_luma=round(float(gray.mean()), 1),
+        tilt_deg=tilt[0],
+        tilt_strength=tilt[1],
         noise=round(noise, 2),
         sharp_region=tuple(round(v, 3) for v in region),
     )

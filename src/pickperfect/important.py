@@ -1,0 +1,183 @@
+"""⭐ Very important photos: the moments a wedding album cannot miss.
+
+These photos are never rejected automatically (at worst they go to Review),
+and for each ⭐ moment the best 2-3 frames are kept, not only one.
+
+How they are found, all offline:
+1. Rituals (Tamil / South Indian weddings): what the photo shows is compared
+   with descriptions of each ritual (SigLIP 2 reads images and words in the
+   same space). Only photos that stand out for a ritual compared with the rest
+   of the same shoot count, so a normal stage photo is not a "thali" photo.
+2. Peak moments: when the photographers suddenly fire many frames within a
+   few seconds (often from several cameras), something important is happening.
+3. The couple: the two most photographed people who appear together. Their
+   best portraits and best photos together are marked.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+from dataclasses import dataclass
+
+import numpy as np
+
+from .embeddings import unpack
+
+RITUALS: dict[str, tuple[str, list[str]]] = {
+    "thali": ("Thali tying (muhurtham)", [
+        "a groom tying a sacred thread necklace around the bride's neck at a hindu wedding",
+        "the thali or mangalsutra tying moment at a south indian wedding"]),
+    "maalai": ("Garland exchange (maalai maatral)", [
+        "a bride and groom exchanging flower garlands", "the couple putting flower garlands on each other"]),
+    "kanyadaan": ("Kanyadaanam", [
+        "a father placing the bride's hand in the groom's hand", "parents giving away the bride in a hindu ritual"]),
+    "saptapadi": ("Saptapadi / metti", [
+        "the bride and groom walking around the sacred fire", "a toe ring being put on the bride's foot"]),
+    "oonjal": ("Oonjal (swing)", [
+        "a bride and groom sitting on a decorated swing", "women circling a couple on a swing"]),
+    "rings": ("Ring exchange", ["a close-up of a couple exchanging wedding rings", "putting a ring on a finger"]),
+    "akshathai": ("Akshathai blessing", [
+        "guests showering rice and flowers on the bride and groom", "elders blessing the bride and groom"]),
+    "stage": ("Stage photo with family", [
+        "a family posing with the bride and groom on a decorated wedding stage",
+        "a group photo with the couple on a wedding reception stage"]),
+    "emotion": ("Emotional moment", [
+        "a person crying with emotion at a wedding", "an emotional hug between the bride and her parents"]),
+}
+BASELINE = ["a photo at an indian wedding", "guests at a wedding", "a wedding venue with people"]
+
+RITUAL_Z = 2.2              # stands out this far from the rest of the shoot
+RITUAL_TOP = 0.04           # and is in the top 4% of the shoot for that ritual
+PEAK_WINDOW_S = 5.0         # frames within +-5 s
+PEAK_MIN_FRAMES = 10
+PEAK_FACTOR = 4.0           # times the shoot's usual pace
+KEEP_PER_MOMENT = 3
+
+
+@dataclass
+class Star:
+    why: str                 # e.g. "Thali tying (muhurtham)"
+    moment: str              # photos of one moment share this id
+
+
+_PROTOS: dict[str, np.ndarray] = {}
+
+
+def _protos() -> tuple[list[str], np.ndarray, np.ndarray] | None:
+    try:
+        if "rituals" not in _PROTOS:
+            from .embeddings import siglip_text_embed
+
+            rows = []
+            for k in RITUALS:
+                t = siglip_text_embed(RITUALS[k][1]).mean(axis=0)
+                rows.append(t / (np.linalg.norm(t) + 1e-8))
+            b = siglip_text_embed(BASELINE).mean(axis=0)
+            _PROTOS["rituals"] = np.stack(rows)
+            _PROTOS["baseline"] = b / (np.linalg.norm(b) + 1e-8)
+        return list(RITUALS), _PROTOS["rituals"], _PROTOS["baseline"]
+    except Exception:
+        return None   # text model missing: rituals are skipped, peaks and couple still work
+
+
+def _time(m: dict) -> float | None:
+    t = m.get("capture_time")
+    try:
+        return _dt.datetime.fromisoformat(t).timestamp() if t else None
+    except ValueError:
+        return None
+
+
+def find_rituals(measurements: dict[str, dict]) -> dict[str, Star]:
+    p = _protos()
+    paths = [k for k, m in measurements.items() if m.get("siglip")]
+    if p is None or len(paths) < 30:
+        return {}
+    keys, protos, base = p
+    x = np.stack([unpack(measurements[k]["siglip"]) for k in paths])
+    s = x @ protos.T - (x @ base)[:, None]          # how much more "ritual" than "any wedding photo"
+    z = (s - s.mean(axis=0)) / (s.std(axis=0) + 1e-6)
+    top = np.quantile(s, 1 - RITUAL_TOP, axis=0)
+    out: dict[str, Star] = {}
+    for i, path in enumerate(paths):
+        j = int(np.argmax(z[i]))
+        if z[i, j] >= RITUAL_Z and s[i, j] >= top[j] and s[i, j] > 0:
+            out[path] = Star(RITUALS[keys[j]][0], f"ritual:{keys[j]}")
+    return out
+
+
+def find_peaks(measurements: dict[str, dict], times: dict[str, float] | None = None) -> dict[str, Star]:
+    """Bursts of shooting far faster than usual. Returns every frame in a peak;
+    the caller keeps the best few."""
+    times = times or {k: t for k, m in measurements.items() if (t := _time(m)) is not None}
+    if len(times) < 30:
+        return {}
+    paths = sorted(times, key=times.get)
+    t = np.array([times[p] for p in paths])
+    lo = np.searchsorted(t, t - PEAK_WINDOW_S, side="left")
+    hi = np.searchsorted(t, t + PEAK_WINDOW_S, side="right")
+    density = hi - lo
+    usual = max(float(np.median(density)), 1.0)
+    hot = (density >= PEAK_MIN_FRAMES) & (density >= PEAK_FACTOR * usual)
+    out: dict[str, Star] = {}
+    peak_id, prev = -1, None
+    for i, p in enumerate(paths):
+        if not hot[i]:
+            continue
+        if prev is None or t[i] - prev > 2 * PEAK_WINDOW_S:
+            peak_id += 1
+        prev = t[i]
+        out[p] = Star(f"Peak moment: {int(density[i])} frames in {int(2 * PEAK_WINDOW_S)} s", f"peak:{peak_id}")
+    return out
+
+
+def find_couple(measurements: dict[str, dict], scores: dict[str, float]) -> tuple[dict[str, Star], tuple | None]:
+    """The two most photographed people who are often together: very likely
+    the bride and groom. Marks their best portraits and best photos together."""
+    from .arrange import find_people
+
+    people = find_people(measurements, list(measurements))
+    if len(people) < 2:
+        return {}, None
+    top = people[:6]
+    best_pair, best_n = None, 0
+    for a in range(len(top)):
+        for b in range(a + 1, len(top)):
+            n = len(set(top[a].photos) & set(top[b].photos))
+            if n > best_n:
+                best_pair, best_n = (top[a], top[b]), n
+    if not best_pair or best_n < 5:
+        return {}, None
+    a, b = best_pair
+    out: dict[str, Star] = {}
+    together = sorted(set(a.photos) & set(b.photos), key=lambda p: -scores.get(p, 0))
+    for p in together[:KEEP_PER_MOMENT * 4]:
+        out[p] = Star("The couple together", "couple:together")
+    for who, person in (("first", a), ("second", b)):
+        solo = [p for p in person.photos if p not in together
+                and len([f for f in measurements[p].get("faces") or [] if f["relative_size"] >= 0.3]) == 1]
+        for p in sorted(solo, key=lambda q: -scores.get(q, 0))[:KEEP_PER_MOMENT]:
+            out.setdefault(p, Star("Portrait of the bride or groom", f"couple:{who}"))
+    return out, (a.photos, b.photos)
+
+
+def find_important(measurements: dict[str, dict], scores: dict[str, float], kind: str = "wedding",
+                   times: dict[str, float] | None = None) -> dict[str, Star]:
+    stars: dict[str, Star] = {}
+    if kind in ("wedding", "event"):
+        stars.update(find_rituals(measurements) if kind == "wedding" else {})
+        try:
+            couple, _ = find_couple(measurements, scores) if kind == "wedding" else ({}, None)
+        except Exception:
+            couple = {}
+        for p, s in couple.items():
+            stars.setdefault(p, s)
+    peaks = find_peaks(measurements, times)
+    # in a peak, only the best few frames are the moment; the rest are ordinary burst frames
+    by_peak: dict[str, list[str]] = {}
+    for p, s in peaks.items():
+        by_peak.setdefault(s.moment, []).append(p)
+    for moment, ps in by_peak.items():
+        for p in sorted(ps, key=lambda q: -scores.get(q, 0))[:KEEP_PER_MOMENT]:
+            stars.setdefault(p, peaks[p])
+    return stars

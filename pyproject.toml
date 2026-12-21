@@ -19,11 +19,11 @@ dependencies = [
   "onnxruntime-directml>=1.18; sys_platform == 'win32'",
   "onnxruntime>=1.18; sys_platform != 'win32'",
   "PySide6-Essentials>=6.7",
+  "pi-heif>=1.0",
   "tokenizers>=0.20,<1",
 ]
 
 [project.optional-dependencies]
-heic = ["pillow-heif>=0.16"]
 dev = ["pytest>=8"]
 
 [project.scripts]

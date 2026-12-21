@@ -30,7 +30,9 @@ RAW_EXTENSIONS = {
     ".iiq",                          # Phase One
     ".mef", ".mos", ".erf", ".kdc", ".dcr",
 }
-RASTER_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".heic", ".heif", ".webp"}
+RASTER_EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".tif", ".tiff", ".png", ".heic", ".heif", ".hif", ".avif", ".webp",
+                     ".bmp"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mts", ".m2ts", ".mkv", ".wmv", ".3gp", ".mpg", ".mpeg", ".mxf"}
 SUPPORTED_EXTENSIONS = RAW_EXTENSIONS | RASTER_EXTENSIONS
 
 # Long side, in pixels, that analysis works at. Big enough to judge focus on
@@ -115,6 +117,38 @@ def read_capture_time(path: Path) -> _dt.datetime | None:
         return None
 
 
+def read_shooting_info(path: Path) -> dict:
+    """Shutter speed, aperture, ISO, focal length and flash, as the camera wrote
+    them. Used to explain decisions the way a photographer would."""
+    out: dict = {}
+    try:
+        import exifread
+
+        with open(path, "rb") as fh:
+            tags = exifread.process_file(fh, details=False)
+
+        def num(tag):
+            v = tags.get(tag)
+            if v is None:
+                return None
+            r = v.values[0] if hasattr(v, "values") and v.values else v
+            try:
+                return float(r.num) / float(r.den) if hasattr(r, "num") else float(r)
+            except (ValueError, ZeroDivisionError, TypeError):
+                return None
+
+        out["shutter_s"] = num("EXIF ExposureTime")
+        out["aperture"] = num("EXIF FNumber")
+        out["iso"] = num("EXIF ISOSpeedRatings") or num("EXIF PhotographicSensitivity")
+        out["focal_mm"] = num("EXIF FocalLength")
+        out["focal_35mm"] = num("EXIF FocalLengthIn35mmFilm")
+        flash = num("EXIF Flash")
+        out["flash_fired"] = None if flash is None else bool(int(flash) & 1)
+    except Exception:
+        pass
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def read_camera(path: Path) -> str | None:
     """Which camera body took the photo: make, model and serial number when
     the file has it. Used to line up the clocks of several cameras."""
@@ -169,13 +203,13 @@ def _load_raster(path: Path) -> tuple[np.ndarray, str, tuple[int, int] | None]:
     from PIL import Image, ImageOps
 
     suffix = path.suffix.lower()
-    if suffix in {".heic", ".heif"}:
+    if suffix in {".heic", ".heif", ".hif"}:
         try:
-            import pillow_heif  # type: ignore
+            import pi_heif  # decode-only libheif (no encoders bundled)
 
-            pillow_heif.register_heif_opener()
+            pi_heif.register_heif_opener()
         except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("HEIC support needs the pillow-heif package") from exc
+            raise RuntimeError("HEIC support needs the pi-heif package") from exc
     with Image.open(path) as im:
         size = im.size
         im.draft("RGB", (DETAIL_LONG_SIDE, DETAIL_LONG_SIDE))  # fast JPEG downscale

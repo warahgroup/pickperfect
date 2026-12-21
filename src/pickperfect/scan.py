@@ -20,7 +20,7 @@ from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 11          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 12          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
@@ -163,6 +163,9 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     from .imageio import read_camera
 
     res["camera"] = read_camera(Path(path))
+    from .imageio import read_shooting_info
+
+    res["shot"] = read_shooting_info(Path(path))
     res["load_s"] = round(t1 - t0, 3)
     res["analyze_s"] = round(t2 - t1, 3)
     return res
