@@ -1281,9 +1281,17 @@ def selftest(folder: Path, out: Path) -> int:
         "providers": __import__("pickperfect.embeddings", fromlist=["providers"]).providers(),
         "seconds": round(res.seconds, 2),
     }
+    try:   # the Teach me reasons need the text model and tokenizer inside the frozen app
+        from ..embeddings import siglip_text_embed
+
+        e = siglip_text_embed(["a person with closed eyes"])
+        summary["text_model"] = "ok" if e.shape == (1, 768) else f"bad shape {e.shape}"
+    except Exception as ex:
+        summary["text_model"] = f"{type(ex).__name__}: {ex}"
     out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
     ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
-          and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0)
+          and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
+          and summary["text_model"] == "ok")
     return 0 if ok else 1
 
 
