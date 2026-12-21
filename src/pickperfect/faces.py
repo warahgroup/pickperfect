@@ -7,6 +7,8 @@ Pipeline per photo
 3. MediaPipe Face Landmarker reads that crop and gives blink and smile scores
    (blendshapes) plus eye landmarks.
 4. Sharpness is measured on the face and on each eye in the detail image.
+5. Faces big enough get an identity code (SFace), used to group photos by
+   person when arranging a shoot. It never leaves the PC.
 
 Both models are loaded once per worker process and reused.
 """
@@ -27,6 +29,11 @@ CROP_MARGIN = 0.45          # extra space around a face box for the landmarker
 LANDMARK_SIZE = 384         # face crops are resized to this for MediaPipe
 BLINK_CLOSED = 0.55         # blendshape score above which an eye counts as closed
 
+IDENTITY_MIN_PX = 40        # faces narrower than this in the detail image get no identity code
+# 5-point template SFace was trained with (eyes, nose tip, mouth corners), 112 x 112
+_ID_TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+                         [41.5493, 92.3655], [70.7299, 92.2041]], np.float32)
+
 # MediaPipe face-mesh landmark indices around each eye
 _EYE_A = [33, 160, 158, 133, 153, 144, 163, 7, 246, 161, 159, 157, 173, 155, 154, 145]
 _EYE_B = [362, 385, 387, 263, 373, 380, 390, 249, 466, 388, 386, 384, 398, 382, 381, 374]
@@ -44,6 +51,7 @@ class Face:
     smile: float | None = None
     face_sharpness: float = 0.0
     eye_sharpness: float | None = None       # the sharper of the two eyes
+    identity: str | None = None              # SFace code (packed), for grouping by person
 
     @property
     def eyes_closed(self) -> bool:
@@ -69,6 +77,23 @@ class _Models:
     detector = None
     landmarker = None
     retina = None
+    recognizer = None
+
+
+def identity_code(detail: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """128-number identity code of one face from its MediaPipe landmarks
+    (detail-image pixels). Same person -> cosine similarity above ~0.36."""
+    if _Models.recognizer is None:
+        _Models.recognizer = cv2.FaceRecognizerSF.create(str(model_path("sface.onnx")), "")
+    eyes = sorted([pts[468], pts[473]], key=lambda p: p[0])       # iris centres, image-left first
+    mouth = sorted([pts[61], pts[291]], key=lambda p: p[0])
+    src = np.array([eyes[0], eyes[1], pts[1], mouth[0], mouth[1]], np.float32)
+    m, _ = cv2.estimateAffinePartial2D(src, _ID_TEMPLATE, method=cv2.LMEDS)
+    if m is None:
+        raise ValueError("face could not be aligned")
+    aligned = cv2.warpAffine(detail, m, (112, 112), flags=cv2.INTER_AREA if m[0, 0] < 1 else cv2.INTER_LINEAR)
+    v = _Models.recognizer.feature(aligned).ravel().astype(np.float32)
+    return v / (np.linalg.norm(v) + 1e-8)
 
 
 RETINA_LONG_SIDE = 1600     # RetinaFace input size; finds faces down to ~12 px at this scale
@@ -237,5 +262,12 @@ def analyze_faces(bgr: np.ndarray, detail: np.ndarray, accurate: bool = True) ->
                         eye_scores.append(sharpness_in_region(detail, eb))
                 if eye_scores:
                     f.eye_sharpness = round(float(max(eye_scores)), 4)
+                if dbox[2] >= IDENTITY_MIN_PX and len(pts) >= 478:
+                    try:
+                        from .embeddings import pack
+
+                        f.identity = pack(identity_code(detail, pts))
+                    except (cv2.error, ValueError, OSError, RuntimeError):
+                        f.identity = None   # grouping by person is a bonus; never lose the photo
         faces.append(f)
     return FaceResult(faces)

@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from .. import __version__, overrides
 from ..decide import KEEP, REJECT, REVIEW
 from ..presets import PRESETS, get_preset
-from ..scan import ScanResult, apply_folders, apply_xmp, final_verdict, find_images, scan, thumb_path, write_report
+from ..scan import (ScanResult, apply_folders, apply_xmp, final_verdict, find_images, has_moves, scan, thumb_path,
+                    undo_folders, write_report)
 from . import theme
 
 APP_NAME = "PickPerfect"
@@ -661,13 +662,18 @@ class TeachDialog(QDialog):
         self.worker = worker
         worker.moveToThread(self.thread)
         self.thread.started.connect(worker.run)
-        worker.progress.connect(lambda d, t: (self.bar.setRange(0, max(t, 1)), self.bar.setValue(d),
-                                              self.status.setText(f"Looking at your photos: {d:,} of {t:,}")))
-        worker.finished.connect(done)
-        worker.failed.connect(self._failed)
+        # queued: GUI updates must run on the window's thread, not the worker's
+        worker.progress.connect(self._progress, Qt.QueuedConnection)
+        worker.finished.connect(done, Qt.QueuedConnection)
+        worker.failed.connect(self._failed, Qt.QueuedConnection)
         worker.finished.connect(self.thread.quit)
         worker.failed.connect(self.thread.quit)
         self.thread.start()
+
+    def _progress(self, d: int, t: int):
+        self.bar.setRange(0, max(t, 1))
+        self.bar.setValue(d)
+        self.status.setText(f"Looking at your photos: {d:,} of {t:,}")
 
     def _analysed(self, questions):
         self.bar.hide()
@@ -785,6 +791,12 @@ class HomePage(QWidget):
         self.go.setEnabled(False)
         self.go.clicked.connect(self._go)
         bottom.addWidget(self.chosen, 1)
+        self.undo_btn = QPushButton("Put photos back")
+        self.undo_btn.setToolTip("Undo \"Sort into folders\" and \"Arrange\" for this shoot: every photo goes back "
+                                 "to its old name and folder.")
+        self.undo_btn.clicked.connect(self._undo)
+        self.undo_btn.hide()
+        bottom.addWidget(self.undo_btn)
         bottom.addWidget(self.go)
         outer.addLayout(bottom)
         outer.addStretch()
@@ -794,10 +806,27 @@ class HomePage(QWidget):
     def set_folder(self, folder: Path) -> None:
         self.folder = folder
         n = len(find_images(folder, self.recursive.isChecked()))
+        if n == 0 and not self.recursive.isChecked() and find_images(folder, True):
+            self.recursive.setChecked(True)     # e.g. arranged into a folder per moment
+            n = len(find_images(folder, True))
+        self.undo_btn.setVisible(has_moves(folder))
         self.chosen.setText(f"{folder}   ·   {n:,} photos found")
         self.go.setEnabled(n > 0)
         if n == 0:
             self.chosen.setText(f"{folder}   ·   no photos found in this folder")
+
+    def _undo(self):
+        if not self.folder:
+            return
+        if QMessageBox.question(self, APP_NAME, "Put every photo of this shoot back to its old name and folder?\n\n"
+                                "This undoes \"Sort into folders\" and \"Arrange\".") != QMessageBox.Yes:
+            return
+        try:
+            n = undo_folders(self.folder)
+            QMessageBox.information(self, APP_NAME, f"Done. {n:,} files are back where they were.")
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Some files could not be moved back:\n{e}")
+        self.set_folder(self.folder)
 
     def _go(self):
         if not self.folder:
@@ -935,6 +964,7 @@ class ResultsPage(QWidget):
         self.result: ScanResult | None = None
         self.overrides: dict[str, str] = {}
         self.target: dict[str, str] = {}   # from "Keep best N"; not learned from
+        self.kind = "wedding"              # type of shoot, for naming moments
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 14, 20, 14)
@@ -962,6 +992,11 @@ class ResultsPage(QWidget):
                                     "with favourites your client can send back. No internet or server needed.")
         self.gallery_btn.clicked.connect(self._gallery)
         top.addWidget(self.gallery_btn)
+        self.arrange_btn = QPushButton("Arrange…")
+        self.arrange_btn.setToolTip("Put photos in order across all cameras, by moment and person, rename them,\n"
+                                    "and pick album photos. Nothing is copied, and it can be undone.")
+        self.arrange_btn.clicked.connect(self._arrange)
+        top.addWidget(self.arrange_btn)
         top.addWidget(self.move_btn)
         top.addWidget(self.save_xmp)
         lay.addLayout(top)
@@ -1150,7 +1185,7 @@ class ResultsPage(QWidget):
         self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery")
         self._gworker.moveToThread(self._gthread)
         self._gthread.started.connect(self._gworker.run)
-        self._gworker.progress.connect(lambda d, t: dlg.setValue(d))
+        self._gworker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
 
         def done(index):
             dlg.close()
@@ -1162,8 +1197,8 @@ class ResultsPage(QWidget):
             dlg.close()
             QMessageBox.warning(self, APP_NAME, f"Could not make the gallery:\n{msg}")
 
-        self._gworker.finished.connect(done)
-        self._gworker.failed.connect(failed)
+        self._gworker.finished.connect(done, Qt.QueuedConnection)
+        self._gworker.failed.connect(failed, Qt.QueuedConnection)
         self._gworker.finished.connect(self._gthread.quit)
         self._gworker.failed.connect(self._gthread.quit)
         self._gthread.start()
@@ -1174,11 +1209,39 @@ class ResultsPage(QWidget):
         if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review and 3_Reject folders?\n\n"
                                 "Nothing is deleted. You can move everything back from the same folder later.") != QMessageBox.Yes:
             return
+        mapping: dict[str, str] = {}
         try:
-            apply_folders(self.result, self.effective())
-            QMessageBox.information(self, APP_NAME, "Done. Your photos are now sorted into folders.")
+            mapping = apply_folders(self.result, self.effective())   # also points the result at the new paths
+            QMessageBox.information(self, APP_NAME, "Done. Your photos are now sorted into folders.\n\n"
+                                    "To undo, open this shoot again and press \"Put photos back\".")
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Could not move some files:\n{e}")
+        self._reload(mapping)
+
+    def _reload(self, mapping: dict[str, str]):
+        """Photos moved: show them at their new paths, keeping "Keep best N" choices."""
+        target = {mapping.get(p, p): v for p, v in self.target.items()}
+        self.load(self.result)
+        self.target = target
+        for it in self.model.all:
+            if it.path in target and it.path not in self.overrides:
+                it.verdict = target[it.path]
+        self.model.set_filter(self.model.filter)
+        self._update_counts()
+
+    def _arrange(self):
+        if not self.result:
+            return
+        from .arrange_dialog import ArrangeDialog
+
+        missing = [p for p in self.result.verdicts if not Path(p).exists()]
+        if missing:
+            QMessageBox.warning(self, APP_NAME, f"{len(missing):,} photos are no longer where they were "
+                                "(moved or renamed outside PickPerfect). Scan the shoot again first.")
+            return
+        d = ArrangeDialog(self.result, self.effective(), self.kind, self)
+        d.arranged.connect(lambda done: self._reload(done.mapping))
+        d.exec()
 
 
 # ----------------------------------------------------------------- window
@@ -1213,9 +1276,9 @@ class MainWindow(QMainWindow):
         self.worker = ScanWorker(folder, shoot, strictness, recursive)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(self.scan_page.update)
-        self.worker.finished.connect(self._done)
-        self.worker.failed.connect(self._failed)
+        self.worker.progress.connect(self.scan_page.update, Qt.QueuedConnection)
+        self.worker.finished.connect(self._done, Qt.QueuedConnection)
+        self.worker.failed.connect(self._failed, Qt.QueuedConnection)
         self.worker.finished.connect(self.thread.quit)
         self.worker.failed.connect(self.thread.quit)
         self.thread.start()
@@ -1229,6 +1292,7 @@ class MainWindow(QMainWindow):
             self.worker.stop()
 
     def _done(self, res: ScanResult):
+        self.results.kind = self.worker.shoot if self.worker else "wedding"
         self.results.load(res)
         self.stack.setCurrentWidget(self.results)
 
@@ -1288,10 +1352,27 @@ def selftest(folder: Path, out: Path) -> int:
         summary["text_model"] = "ok" if e.shape == (1, 768) else f"bad shape {e.shape}"
     except Exception as ex:
         summary["text_model"] = f"{type(ex).__name__}: {ex}"
+    summary["identity_faces"] = sum(1 for m in res.measurements.values() for f in m.get("faces") or [] if f.get("identity"))
+    try:   # arrange: rename in place with album links, then put everything back
+        from .. import arrange
+        from ..scan import undo_folders
+
+        before = sorted(p.name for p in folder.iterdir())
+        opts = arrange.Options(which="all", prefix="Test", album=1, people_folders=True)
+        plan = arrange.make_plan(folder, res.measurements, res.verdicts, {}, opts, "wedding")
+        done = arrange.apply_plan(plan, opts)
+        renamed = sorted(p.name for p in folder.iterdir())
+        undone = undo_folders(folder)
+        after = sorted(p.name for p in folder.iterdir())
+        summary["arrange"] = ("ok" if after == before and done.moved == len(plan.order) and done.linked >= 1
+                              and undone >= done.moved else f"before={before} renamed={renamed} after={after} "
+                              f"moved={done.moved} linked={done.linked} {done.link_error} undone={undone}")
+    except Exception as ex:
+        summary["arrange"] = f"{type(ex).__name__}: {ex}"
     out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
     ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
           and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
-          and summary["text_model"] == "ok")
+          and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok")
     return 0 if ok else 1
 
 

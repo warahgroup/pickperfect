@@ -73,6 +73,12 @@ MODELS: dict[str, ModelFile] = {
             "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
             "Apache 2.0 (Gemma tokenizer as used by SigLIP 2)",
         ),
+        ModelFile(
+            "sface.onnx",
+            "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+            "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+            "Apache 2.0 (OpenCV Zoo SFace face recognition)",
+        ),
     ]
 }
 

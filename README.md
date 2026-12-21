@@ -13,8 +13,27 @@ It never deletes anything.
 | Duplicates and bursts, best-of-group pick, "Keep best N" | done |
 | Windows app, offline client gallery export | done |
 | Teach me: learns your taste from past kept / rejected photos, and asks why for rejects it cannot explain | done |
+| Arrange: camera clock fix, moments, people, story / time / best order, renaming, album picks, coverage check | done |
 | Windows installer (.exe), built and self-tested on GitHub Actions | done |
 | Benchmark on real shoots | next |
+
+### Arrange
+
+After a cull, **Arrange…** puts the chosen photos in order. Nothing is ever copied:
+
+- **Camera clocks**: photos of the same moment from different cameras are matched, and each camera's clock
+  difference is measured (you can correct it).
+- **Moments**: the shoot is split where time jumps or the scene changes; names such as Haldi, Ceremony or
+  Reception are guessed from the photos and can be changed.
+- **People**: faces are grouped by person (most photographed first); you name the key people.
+- **Order**: by time, story order, or best first inside each moment. New names like `Wedding_0001.CR3`
+  (optionally keeping the camera's name at the end); .xmp sidecars follow their photo.
+- **How**: rename in place, or move into a folder per moment (same drive, so instant and no extra space).
+- **Album picks** (best N, every moment and key person included) and **people folders** are hard links in
+  `PickPerfect links`: the same files under a second name, no extra space. On drives without hard links
+  (FAT/exFAT) lists are written instead.
+- **Coverage**: warns when a key person has no photo among the ones you keep.
+- Every step is logged as it happens; **Put photos back** on the start screen undoes sorting and arranging.
 
 ### Teach me
 

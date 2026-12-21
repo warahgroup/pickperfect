@@ -20,14 +20,27 @@ from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 9           # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 10          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
 
 
+LINKS_DIR = "PickPerfect links"       # album / people folders of hard links (same files again)
+SKIP_MARKERS = (".pickperfect-links", ".pickperfect-gallery")
+
+
 def find_images(folder: Path, recursive: bool = False) -> list[Path]:
-    it: Iterable[Path] = folder.rglob("*") if recursive else folder.iterdir()
-    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | {WORK_DIR}
+    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | {WORK_DIR, LINKS_DIR}
+    if recursive:
+        found: list[Path] = []
+        for root, dirs, names in os.walk(folder):
+            # never count the same photo twice: skip link folders and exported galleries
+            dirs[:] = [d for d in dirs if d not in skip
+                       and not any((Path(root) / d / mk).exists() for mk in SKIP_MARKERS)]
+            found += [Path(root) / n for n in names]
+        it: Iterable[Path] = found
+    else:
+        it = folder.iterdir()
     files = [p for p in it if p.is_file() and is_supported(p) and not (set(p.relative_to(folder).parts[:-1]) & skip)]
     # When a RAW and a JPEG share a name (RAW+JPEG shooting), judge the RAW.
     raw_stems = {(p.parent, p.stem.lower()) for p in files if not p.suffix.lower() in {".jpg", ".jpeg"}}
@@ -135,6 +148,9 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     res["embed_s"] = round(time.perf_counter() - t3, 3)
     res["preview_source"] = img.source
     res["capture_time"] = img.capture_time.isoformat() if img.capture_time else None
+    from .imageio import read_camera
+
+    res["camera"] = read_camera(Path(path))
     res["load_s"] = round(t1 - t0, 3)
     res["analyze_s"] = round(t2 - t1, 3)
     return res
@@ -354,58 +370,208 @@ def _companions(p: Path) -> list[Path]:
     return out
 
 
-def apply_folders(result: ScanResult, overrides: dict[str, str] | None = None) -> Path:
+class MoveLog:
+    """Undo log for every file PickPerfect moves, renames or links.
+
+    One line per step, written and flushed before the next step, so undo still
+    works if the PC stops half way. (Older versions wrote moves.json.)
+    """
+
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.file = self.folder / WORK_DIR / "moves.jsonl"
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.file, "a", encoding="utf-8")
+        self._start: dict[str, str] = {}     # where a file is now -> where it was before this run
+        self._links: list[str] = []
+        self._n = 0
+
+    def _write(self, item: list[str]) -> None:
+        self._fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        self._fh.flush()
+        self._n += 1
+        if self._n % 50 == 0:
+            os.fsync(self._fh.fileno())
+
+    def move(self, src: Path, dest: Path) -> None:
+        self._write([str(src), str(dest)])        # logged first: a crash mid-move is still undoable
+        shutil.move(str(src), str(dest))          # same drive: a rename, no copy, no extra space
+        self._start[str(dest)] = self._start.pop(str(src), str(src))
+
+    def link(self, dest: Path) -> None:
+        self._write(["link", str(dest)])
+        self._links.append(str(dest))
+
+    def mkdir(self, d: Path) -> None:
+        missing = []
+        while not d.exists():
+            missing.append(d)
+            d = d.parent
+        for m in reversed(missing):     # each new folder logged, so undo removes them all
+            m.mkdir()
+            self._write(["dir", str(m)])
+
+    @property
+    def mapping(self) -> dict[str, str]:
+        """old path -> new path for every file moved in this run."""
+        return {start: now for now, start in self._start.items() if start != now}
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            self._fh.close()
+
+
+def read_log(folder: Path) -> list[list[str]]:
+    work = Path(folder) / WORK_DIR
+    items: list[list[str]] = []
+    old = work / "moves.json"
+    if old.exists():
+        try:
+            items += json.loads(old.read_text())
+        except ValueError:
+            pass
+    new = work / "moves.jsonl"
+    if new.exists():
+        for line in new.read_text(encoding="utf-8").splitlines():
+            try:
+                items.append(json.loads(line))
+            except ValueError:
+                pass   # a line cut short by a crash
+    return items
+
+
+def has_moves(folder: Path | str) -> bool:
+    return bool(read_log(Path(folder)))
+
+
+def free_stem(dest_dir: Path, src: Path, stem: str) -> str:
+    """stem, or stem_1, stem_2... so no file already there is ever overwritten.
+    The photo and its sidecars always get the same new name."""
+    group = [src] + _companions(src)
+    cand, k = stem, 1
+    while any((dest_dir / (cand + f.name[len(src.stem):])).exists()
+              and (dest_dir / (cand + f.name[len(src.stem):])) != f for f in group):
+        cand, k = f"{stem}_{k}", k + 1
+    return cand
+
+
+def move_with_sidecars(log: MoveLog, src: Path, dest_dir: Path, stem: str) -> Path:
+    group = [src] + _companions(src)
+    stem = free_stem(dest_dir, src, stem)
+    for f in group:
+        log.move(f, dest_dir / (stem + f.name[len(src.stem):]))
+    return dest_dir / (stem + src.suffix)
+
+
+def apply_folders(result: ScanResult, overrides: dict[str, str] | None = None) -> dict[str, str]:
     """Move photos into 1_Keep / 2_Review / 3_Reject. Nothing is deleted.
 
-    Every move is logged so `undo` can put everything back.
+    Every move is logged so `undo` can put everything back. Returns old path ->
+    new path, and points `result` at the new paths.
     """
-    log = result.folder / WORK_DIR / "moves.json"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    moves: list[list[str]] = json.loads(log.read_text()) if log.exists() else []
-
-    def save_log():   # written as it goes, so undo works even if the PC stops half way
-        tmp = log.with_suffix(".tmp")
-        tmp.write_text(json.dumps(moves, indent=0))
-        os.replace(tmp, log)
-
+    log = MoveLog(result.folder)
     try:
-        for n, path in enumerate(sorted(result.verdicts)):
+        for path in sorted(result.verdicts):
             src = Path(path)
             if not src.exists():
                 continue
             dest_dir = src.parent / FOLDER_NAMES[final_verdict(result, path, overrides)]
-            dest_dir.mkdir(exist_ok=True)
-            group = [src] + _companions(src)
-            # same name already in the folder (e.g. two cards both had IMG_0001): give this photo
-            # and its sidecars a new name together, never skip it and never overwrite
-            stem, k = src.stem, 1
-            while any((dest_dir / (stem + f.name[len(src.stem):])).exists() for f in group):
-                stem, k = f"{src.stem}_{k}", k + 1
-            for f in group:
-                dest = dest_dir / (stem + f.name[len(src.stem):])
-                shutil.move(str(f), str(dest))   # a rename on the same drive: no copy, no extra space
-                moves.append([str(f), str(dest)])
-            if n % 50 == 0:
-                save_log()
+            log.mkdir(dest_dir)
+            # same name already there (two cards both had IMG_0001): a new name, never skipped or overwritten
+            move_with_sidecars(log, src, dest_dir, src.stem)
     finally:
-        save_log()
-    return log
+        log.close()
+        mapping = log.mapping
+        remap_paths(result.folder, mapping)
+        remap_result(result, mapping)
+    return mapping
 
 
 def undo_folders(folder: Path | str) -> int:
+    """Put every photo back where it was before sorting and arranging, and
+    remove the link folders. Works through the log newest first."""
     folder = Path(folder).resolve()
-    log = folder / WORK_DIR / "moves.json"
-    if not log.exists():
+    items = read_log(folder)
+    if not items:
         return 0
-    moves = json.loads(log.read_text())
     n = 0
-    for src, dest in reversed(moves):
-        if Path(dest).exists() and not Path(src).exists():
-            shutil.move(dest, src)
-            n += 1
+    back: list[tuple[str, str]] = []
+    for it in reversed(items):
+        if it[0] == "link":
+            try:
+                Path(it[1]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif it[0] == "dir":
+            d = Path(it[1])
+            (d / ".pickperfect-links").unlink(missing_ok=True)
+            try:
+                d.rmdir()   # only if empty: never removes anything the photographer added
+            except OSError:
+                pass
+        else:
+            src, dest = it
+            if Path(dest).exists() and not Path(src).exists():
+                Path(src).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(dest, src)
+                back.append((dest, src))
+                n += 1
     for name in FOLDER_NAMES.values():
         for d in folder.rglob(name):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
-    log.unlink()
+    for f in ("moves.json", "moves.jsonl"):
+        (folder / WORK_DIR / f).unlink(missing_ok=True)
+    remap_paths(folder, compose_moves(back))
     return n
+
+
+def compose_moves(pairs) -> dict[str, str]:
+    """A list of moves (a->b, then b->c...) as one mapping first -> last."""
+    start: dict[str, str] = {}
+    for a, b in pairs:
+        start[b] = start.pop(a, a)
+    return {s: now for now, s in start.items() if s != now}
+
+
+def remap_paths(folder: Path | str, mapping: dict[str, str]) -> None:
+    """Photos were renamed or moved: carry their analysis, thumbnails and the
+    photographer's own decisions over to the new paths, so nothing is analysed
+    twice and no decision is lost."""
+    if not mapping:
+        return
+    folder = Path(folder)
+    db_file = folder / WORK_DIR / "cache.db"
+    if db_file.exists():
+        db = sqlite3.connect(db_file)
+        try:
+            for old, new in mapping.items():
+                db.execute("DELETE FROM m WHERE path=?", (new,))
+                db.execute("UPDATE m SET path=? WHERE path=?", (new, old))
+            db.commit()
+        finally:
+            db.close()
+    for old, new in mapping.items():
+        t_old, t_new = thumb_path(folder, old), thumb_path(folder, new)
+        if t_old.exists() and not t_new.exists():
+            try:
+                os.replace(t_old, t_new)
+            except OSError:
+                pass
+    from . import overrides
+
+    ov = overrides.load(folder)
+    if any(k in mapping for k in ov):
+        overrides.save(folder, {mapping.get(k, k): v for k, v in ov.items()})
+
+
+def remap_result(result: "ScanResult", mapping: dict[str, str]) -> None:
+    """Point an open result at the photos' new paths (after sorting or arranging)."""
+    if not mapping:
+        return
+    for d in (result.measurements, result.verdicts, result.errors):
+        moved = {k: d.pop(k) for k in [k for k in d if k in mapping]}
+        for k, v in moved.items():
+            d[mapping[k]] = v

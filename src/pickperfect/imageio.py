@@ -115,6 +115,25 @@ def read_capture_time(path: Path) -> _dt.datetime | None:
         return None
 
 
+def read_camera(path: Path) -> str | None:
+    """Which camera body took the photo: make, model and serial number when
+    the file has it. Used to line up the clocks of several cameras."""
+    try:
+        import exifread
+
+        with open(path, "rb") as fh:
+            tags = exifread.process_file(fh, details=False, stop_tag="BodySerialNumber")
+        model = str(tags.get("Image Model") or "").strip()
+        make = str(tags.get("Image Make") or "").strip()
+        serial = str(tags.get("EXIF BodySerialNumber") or "").strip()
+        if not model and not make:
+            return None
+        name = model if model.lower().startswith(make.lower().split(" ")[0]) or not make else f"{make} {model}"
+        return f"{name} #{serial}" if serial else name
+    except Exception:
+        return None
+
+
 def _load_raw(path: Path) -> tuple[np.ndarray, str, tuple[int, int] | None]:
     import rawpy
 

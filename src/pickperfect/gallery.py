@@ -59,6 +59,8 @@ def export_gallery(
         raise FileExistsError(f"{out} is not empty; choose an empty folder")
     (out / "photos").mkdir(parents=True, exist_ok=True)
     (out / "thumbs").mkdir(parents=True, exist_ok=True)
+    # so a later scan with sub-folders never mistakes the gallery copies for photos of the shoot
+    (out / ".pickperfect-gallery").write_text("Client gallery made by PickPerfect.\n")
     items: list[dict | None] = [None] * len(photos)
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
