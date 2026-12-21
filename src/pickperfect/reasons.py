@@ -73,7 +73,7 @@ def auto_reason(m: dict) -> str | None:
     subj = m.get("subject")
     if subj and not main and subj.get("sharpness", 1) < 0.10:
         return "blur"
-    if m.get("highlights_clipped", 0) > 0.08 or (m.get("mean_luma", 128) < 22 and m.get("shadows_clipped", 0) > 0.3):
+    if m.get("highlights_clipped", 0) > 0.15 or (m.get("mean_luma", 128) < 22 and m.get("shadows_clipped", 0) > 0.3):
         return "exposure"
     return None
 

@@ -102,3 +102,27 @@ def test_soft_subject_without_face_is_rejected():
     v = decide_all(ms, get_preset("wildlife"))
     assert v["soft"].verdict == REJECT and "bird" in v["soft"].reasons[0]
     assert v["p0"].verdict == KEEP
+
+
+def test_people_count_and_smiles():
+    from pickperfect.app.main import checked_text, people_text
+
+    m = {"faces": [_face() | {"smile": s} for s in (0.8, 0.6, 0.05)] + [_face(w=0.01, rel=0.05)]}
+    assert people_text(m) == "4 people  ·  2 of 3 smiling"
+    assert people_text({"faces": []}) == ""
+    assert "eyes open" not in checked_text({"faces": [], "subject": None})
+
+
+def test_bright_backdrop_is_fine_when_faces_are_well_exposed():
+    def m(face_luma, face_blown, white):
+        return {"sharpness": 0.8, "sharpness_global": 0.4, "blur_anisotropy": 0.1, "highlights_clipped": white,
+                "shadows_clipped": 0.0, "mean_luma": 150,
+                "faces": [_face() | {"luma": face_luma, "blown": face_blown}]}
+
+    ms = {"/a.jpg": m(140, 0.0, 0.25), "/b.jpg": m(240, 0.4, 0.25), "/c.jpg": m(20, 0.0, 0.0)}
+    for i, k in enumerate(ms):
+        ms[k]["capture_time"] = f"2026-01-01T10:0{i}:00"
+    v = decide_all(ms, get_preset("wedding"))
+    assert v["/a.jpg"].verdict == KEEP
+    assert v["/b.jpg"].verdict == REVIEW and "overexposed faces" in v["/b.jpg"].reasons[0]
+    assert v["/c.jpg"].verdict == REVIEW and "dark" in v["/c.jpg"].reasons[0]

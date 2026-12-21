@@ -86,7 +86,12 @@ def frame_score(m: dict, tier: int, group_sharp_max: float, group_face_max: floa
             s += 0.8 * (focus / group_face_max if group_face_max else 0)
             open_share = np.mean([0.0 if f.get("eyes_closed") else (0.5 if f.get("one_eye_closed") else 1.0) for f in main])
             s += 1.0 * open_share
-            s += 0.2 * np.mean([f.get("smile") or 0.0 for f in main])
+        # everyone counts for blinks, not only the main faces: the frame where all eyes are open wins
+        read = [f for f in faces if f.get("blink_left") is not None or f.get("eyes_closed")]
+        if read:
+            s += 0.6 * np.mean([0.0 if f.get("eyes_closed") else (0.5 if f.get("one_eye_closed") else 1.0) for f in read])
+            # share of people smiling: in a burst, the frame where most people smile wins
+            s += 0.5 * np.mean([1.0 if (f.get("smile") or 0.0) >= 0.35 else 0.0 for f in main])
     s -= 0.5 * min(m.get("highlights_clipped", 0) * 5, 1)
     return float(s)
 

@@ -65,14 +65,28 @@ class ScanWorker(QObject):
 
 
 class Item:
-    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked")
+    __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked",
+                 "people")
 
     def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
-                 checked=""):
+                 checked="", people=""):
         self.path, self.name, self.verdict, self.reasons = path, name, verdict, reasons
         self.group, self.group_size, self.best, self.error = group, group_size, best, error
         self.taste = taste
         self.checked = checked    # what was checked and found fine, in words
+        self.people = people      # e.g. "12 people · 9 smiling"
+
+
+def people_text(m: dict) -> str:
+    from ..decide import people_summary
+
+    n, smiling, read = people_summary(m)
+    if not n:
+        return ""
+    text = "1 person" if n == 1 else f"{n} people"
+    if read:
+        text += f"  ·  {smiling} of {read} smiling" if read > 1 else ("  ·  smiling" if smiling else "  ·  not smiling")
+    return text
 
 
 def checked_text(m: dict) -> str:
@@ -82,7 +96,7 @@ def checked_text(m: dict) -> str:
     faces = _main_faces(m)
     if faces:
         n = len(faces)
-        return f"Sharp, well exposed, eyes open on {'the face' if n == 1 else f'all {n} faces'}."
+        return f"Sharp, well exposed, eyes open on {'the face' if n == 1 else f'all {n} main faces'}."
     subj = m.get("subject")
     if subj and subj.get("label"):
         return f"Sharp and well exposed. No faces; the main subject ({subj['label']}) is in focus."
@@ -971,6 +985,8 @@ class DetailPanel(QFrame):
             self.reasons.setText("<br>".join(f"• {r}" for r in it.reasons))
         else:
             self.reasons.setText(f'<span style="color:{theme.MUTED}">{it.checked or "No problems found."}</span>')
+        if it.people and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.TEXT}">👥 {it.people}</span>')
         if it.taste is not None and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Matches your style: '
                                  f'{it.taste:.0%}</span>')
@@ -1066,6 +1082,7 @@ class ResultsPage(QWidget):
             verdict = self.overrides.get(path, v.verdict)
             items.append(Item(path, Path(path).name, verdict, v.reasons, v.group, v.group_size, v.best_in_group,
                               checked=checked_text(res.measurements.get(path, {})),
+                              people=people_text(res.measurements.get(path, {})),
                               taste=v.taste))
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
@@ -1177,10 +1194,21 @@ class ResultsPage(QWidget):
     def _save_xmp(self):
         if not self.result:
             return
+        from ..imageio import is_raw
+
+        raws = sum(1 for p in self.result.verdicts if is_raw(Path(p)))
+        if raws == 0:
+            if QMessageBox.question(
+                    self, APP_NAME, "These photos are JPGs. Lightroom reads rating files only for RAW photos, so "
+                    "it will not see these ratings.\n\nFor JPGs, \"Sort into folders\" works with every program.\n\n"
+                    "Save the rating files anyway (for Bridge or darktable)?") != QMessageBox.Yes:
+                return
         try:
-            n = apply_xmp(self.result, "both", self.effective())
+            n = apply_xmp(self.result, "lightroom", self.effective())   # one small .xmp per photo
+            extra = ("" if raws == len(self.result.verdicts) or raws == 0 else
+                     f"\n\nNote: Lightroom only reads them for the {raws:,} RAW photos, not for JPGs.")
             QMessageBox.information(self, APP_NAME, f"Saved ratings for {n:,} photos.\n\n"
-                                    "In Lightroom: select the photos, then Metadata › Read Metadata from Files.")
+                                    "In Lightroom: select the photos, then Metadata › Read Metadata from Files." + extra)
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, f"Could not write the rating files:\n{e}\n\n"
                                 "Check that the folder is not read-only (for example a memory card that is locked).")

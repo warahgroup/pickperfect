@@ -184,8 +184,9 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
     ys = [b[1] for b in top_boxes] + [b[1] + b[3] for b in top_boxes]
     region = (min(xs) / W, min(ys) / H, (max(xs) - min(xs)) / W, (max(ys) - min(ys)) / H) if top_boxes else (0, 0, 1, 1)
 
-    # Exposure on luminance, plus per-channel clipping for highlights
-    hi = float((bgr.max(axis=2) >= 250).mean())
+    # Blown highlights = pure white with no detail left (all three channels clipped).
+    # One clipped channel is only a strong colour (red saree, yellow flowers), not overexposure.
+    hi = float((bgr.min(axis=2) >= 248).mean())
     lo = float((gray <= 4).mean())
 
     return TechnicalResult(

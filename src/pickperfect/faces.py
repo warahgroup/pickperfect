@@ -52,6 +52,8 @@ class Face:
     face_sharpness: float = 0.0
     eye_sharpness: float | None = None       # the sharper of the two eyes
     identity: str | None = None              # SFace code (packed), for grouping by person
+    luma: float | None = None                # mean brightness of the face (0-255)
+    blown: float | None = None               # share of the face that is pure white (no skin detail)
 
     @property
     def eyes_closed(self) -> bool:
@@ -240,6 +242,13 @@ def analyze_faces(bgr: np.ndarray, detail: np.ndarray, accurate: bool = True) ->
         )
         dbox = box * scale
         f.face_sharpness = round(sharpness_in_region(detail, tuple(int(v) for v in dbox)), 4)
+        # exposure of the face itself (inner part, so hair and background do not count)
+        x0, y0 = int(dbox[0] + dbox[2] * 0.2), int(dbox[1] + dbox[3] * 0.2)
+        x1, y1 = int(dbox[0] + dbox[2] * 0.8), int(dbox[1] + dbox[3] * 0.8)
+        skin = detail[max(y0, 0):max(y1, 0), max(x0, 0):max(x1, 0)]
+        if skin.size:
+            f.luma = round(float(cv2.cvtColor(skin, cv2.COLOR_BGR2GRAY).mean()), 1)
+            f.blown = round(float((skin.min(axis=2) >= 248).mean()), 4)
 
         crop, (cx, cy, cw, ch) = _square_crop(detail, dbox, CROP_MARGIN)
         if crop.size and min(crop.shape[:2]) >= 32:

@@ -45,6 +45,16 @@ FACE_ABS_REJECT = 0.10
 FACE_ABS_REVIEW = 0.15
 
 
+SMILING = 0.35     # MediaPipe smile score above which a face counts as smiling
+
+
+def people_summary(m: dict) -> tuple[int, int, int]:
+    """(faces found, faces smiling, faces whose smile could be read)."""
+    faces = m.get("faces") or []
+    read = [f for f in faces if f.get("smile") is not None]
+    return len(faces), sum(1 for f in read if f["smile"] >= SMILING), len(read)
+
+
 def _main_faces(m: dict) -> list[tuple[int, dict]]:
     return [(i, f) for i, f in enumerate(m.get("faces") or [])
             if f["box"][2] >= MAIN_FACE_MIN_WIDTH and f["relative_size"] >= MAIN_FACE_MIN_REL]
@@ -78,6 +88,34 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
             v.worsen(REJECT, f"{who} is out of focus")
         elif s < FACE_ABS_REVIEW or rel < preset.rel_review_below:
             v.worsen(REVIEW, f"{who} is slightly soft")
+
+
+FACE_BLOWN_REVIEW = 0.20      # a fifth of the skin pure white
+FACE_BRIGHT_REVIEW = 225      # mean face brightness (0-255)
+FACE_DARK_REVIEW = 35
+WHOLE_FRAME_WASHED = 0.45     # even with good faces, a frame this white is worth a look
+
+
+def _exposure_verdict(v: "Verdict", m: dict, preset: Preset) -> None:
+    """With people, exposure is judged on their faces: a bright white backdrop,
+    window or stage light behind them is not a mistake. Without people, on the
+    whole frame."""
+    lit = [f for _, f in _main_faces(m) if f.get("luma") is not None]
+    if lit:
+        blown = max(f.get("blown") or 0.0 for f in lit)
+        bright = max(f["luma"] for f in lit)
+        dark = min(f["luma"] for f in lit)
+        if blown > FACE_BLOWN_REVIEW or bright > FACE_BRIGHT_REVIEW:
+            v.worsen(REVIEW, "overexposed faces: bright skin has lost detail")
+        elif dark < FACE_DARK_REVIEW:
+            v.worsen(REVIEW, "faces are very dark: check if they can be brightened")
+        if m["highlights_clipped"] > WHOLE_FRAME_WASHED:
+            v.worsen(REVIEW, f"very bright: {m['highlights_clipped']:.0%} of the frame is pure white")
+        return
+    if m["highlights_clipped"] > preset.highlight_review:
+        v.worsen(REVIEW, f"overexposed: {m['highlights_clipped']:.0%} of the frame is pure white with no detail")
+    if m["mean_luma"] < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
+        v.worsen(REVIEW, "very dark: check if it can be rescued")
 
 
 TASTE_REVIEW_BELOW = 0.15
@@ -130,10 +168,7 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
         elif s < preset.review_below or rel < preset.rel_review_below:
             v.worsen(REVIEW, f"slightly soft ({rel:.0%} of shoot average)")
 
-        if m["highlights_clipped"] > preset.highlight_review:
-            v.worsen(REVIEW, f"overexposed: {m['highlights_clipped']:.0%} of the frame is blown out")
-        if m["mean_luma"] < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
-            v.worsen(REVIEW, "very dark: check if it can be rescued")
+        _exposure_verdict(v, m, preset)
         if preset.judge_faces:
             _faces_verdict(v, m, preset, face_median)
         if not preset.judge_whole_frame:
@@ -153,6 +188,29 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
     return out
 
 
+def _closed(m: dict) -> int:
+    return sum(1 for f in (m.get("faces") or []) if f.get("eyes_closed"))
+
+
+def _why_best(best: str, members: list[str], measurements: dict[str, dict]) -> str:
+    """Why this one won, in words: eyes, smiles, sharpness."""
+    mb = measurements[best]
+    others = [measurements[p] for p in members if p != best]
+    why = []
+    n, smiling, read = people_summary(mb)
+    if n:
+        if _closed(mb) == 0 and any(_closed(o) for o in others):
+            why.append("all eyes open (others have a blink)")
+        elif _closed(mb) == 0 and n > 1:
+            why.append("all eyes open")
+        if read and smiling and smiling >= max(people_summary(o)[1] for o in others):
+            why.append("everyone smiling" if smiling == read and read > 1 else
+                       ("smiling" if read == 1 else f"most smiles ({smiling} of {read})"))
+    if mb.get("sharpness", 0) >= max(o.get("sharpness", 0) for o in others):
+        why.append("sharpest")
+    return (": " + ", ".join(why)) if why else ""
+
+
 def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> None:
     from .groups import CLOSE_CALL, find_groups, name, rank_group
 
@@ -166,7 +224,7 @@ def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> Non
         if len(members) == 1:
             continue
         best_v = out[g.best]
-        best_v.reasons.append(f"best of {len(members)} similar photos")
+        best_v.reasons.append(f"best of {len(members)} similar photos" + _why_best(g.best, members, measurements))
         for p in members:
             if p == g.best or out[p].verdict == REJECT:
                 continue

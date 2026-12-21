@@ -21,7 +21,7 @@ class Preset:
     rel_reject_below: float
     rel_review_below: float
     # exposure: fraction of blown highlights that sends a photo to review
-    highlight_review: float
+    highlight_review: float      # share of the frame pure white, judged only when there is no face
     # very dark frames go to review (RAW can often rescue them)
     dark_luma_review: float
     # phase 2: are closed eyes a reason to reject?
@@ -35,12 +35,12 @@ class Preset:
 PRESETS: dict[str, Preset] = {
     p.key: p
     for p in [
-        Preset("wedding", "Wedding / portrait", 0.15, 0.24, 0.45, 0.65, 0.04, 22, True, False),
-        Preset("event", "Event / party", 0.14, 0.22, 0.42, 0.62, 0.05, 20, True, False),
-        Preset("sports", "Sports / action", 0.15, 0.24, 0.45, 0.65, 0.06, 22, False, False),
-        Preset("wildlife", "Wildlife / birds", 0.17, 0.26, 0.50, 0.70, 0.05, 20, False, False),
-        Preset("landscape", "Landscape / architecture", 0.17, 0.26, 0.50, 0.70, 0.03, 18, False, True, False),
-        Preset("general", "General", 0.15, 0.23, 0.45, 0.65, 0.05, 20, True, False),
+        Preset("wedding", "Wedding / portrait", 0.15, 0.24, 0.45, 0.65, 0.15, 22, True, False),
+        Preset("event", "Event / party", 0.14, 0.22, 0.42, 0.62, 0.15, 20, True, False),
+        Preset("sports", "Sports / action", 0.15, 0.24, 0.45, 0.65, 0.12, 22, False, False),
+        Preset("wildlife", "Wildlife / birds", 0.17, 0.26, 0.50, 0.70, 0.10, 20, False, False),
+        Preset("landscape", "Landscape / architecture", 0.17, 0.26, 0.50, 0.70, 0.08, 18, False, True, False),
+        Preset("general", "General", 0.15, 0.23, 0.45, 0.65, 0.12, 20, True, False),
     ]
 }
 

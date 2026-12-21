@@ -54,3 +54,27 @@ def test_exact_copies_group_even_without_time(tmp_path: Path):
     res = scan(tmp_path, get_preset("general"), workers=1)
     sizes = {Path(k).name: r.group_size for k, r in res.verdicts.items()}
     assert sizes == {"a.jpg": 2, "a_copy.jpg": 2}
+
+
+def test_burst_picks_frame_where_everyone_has_eyes_open_and_says_why():
+    from pickperfect.decide import decide_all
+    from pickperfect.embeddings import pack
+    from pickperfect.presets import get_preset
+    import numpy as np
+
+    e = np.ones(384, np.float32)
+
+    def face(closed, rel, smile):
+        return {"box": [0.4, 0.3, 0.1, 0.13], "relative_size": rel, "face_sharpness": 0.6, "eye_sharpness": 0.6,
+                "eyes_closed": closed, "one_eye_closed": False, "blink_left": 0.9 if closed else 0.1, "smile": smile}
+
+    def shot(sec, back_closed, sharp):
+        return {"sharpness": sharp, "sharpness_global": 0.4, "blur_anisotropy": 0.1, "highlights_clipped": 0,
+                "shadows_clipped": 0, "mean_luma": 120, "capture_time": f"2026-01-01T10:00:0{sec}",
+                "embedding": pack(e), "phash": None,
+                "faces": [face(False, 1.0, 0.8), face(back_closed, 0.2, 0.7)]}
+
+    ms = {"/a.jpg": shot(0, True, 0.82), "/b.jpg": shot(1, False, 0.80)}
+    v = decide_all(ms, get_preset("wedding"))
+    assert v["/b.jpg"].best_in_group
+    assert any("all eyes open (others have a blink)" in r for r in v["/b.jpg"].reasons)
