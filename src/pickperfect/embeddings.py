@@ -105,3 +105,32 @@ def pack(v: np.ndarray) -> str:
 def unpack(s: str) -> np.ndarray:
     v = np.frombuffer(base64.b64decode(s), dtype=np.float16).astype(np.float32)
     return v / (np.linalg.norm(v) + 1e-8)
+
+
+class _Text:
+    sess = None
+    tok = None
+
+
+def siglip_text_embed(texts: list[str]) -> np.ndarray:
+    """SigLIP 2 text embeddings, in the same space as siglip_embed, so a
+    photographer's own words ("groom looking away") can be compared with
+    photos. Only needed while teaching."""
+    if not texts:
+        return np.zeros((0, 768), np.float32)
+    if _Text.sess is None:
+        from tokenizers import Tokenizer
+
+        _Text.tok = Tokenizer.from_file(str(model_path("siglip2_tokenizer.json")))
+        _Text.sess = _open("siglip2_text_int8.onnx")
+    tok = _Text.tok
+    pad, eos = tok.token_to_id("<pad>"), tok.token_to_id("<eos>")
+    rows = []
+    for t in texts:
+        ids = [i for i in tok.encode(t.lower().strip(), add_special_tokens=True).ids if i != pad]
+        if not ids or ids[-1] != eos:
+            ids.append(eos)
+        ids = ids[:64]
+        rows.append(ids + [pad] * (64 - len(ids)))
+    out = _Text.sess.run(["pooler_output"], {"input_ids": np.array(rows, np.int64)})[0].astype(np.float32)
+    return out / (np.linalg.norm(out, axis=1, keepdims=True) + 1e-8)

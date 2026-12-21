@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).parent
 datas, binaries, hidden = [], [], []
-for pkg in ("mediapipe", "onnxruntime", "rawpy", "cv2"):
+for pkg in ("mediapipe", "onnxruntime", "rawpy", "cv2", "tokenizers"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

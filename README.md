@@ -6,14 +6,24 @@ It never deletes anything.
 
 ## Status
 
-| Phase | What | State |
-|---|---|---|
-| 1 | Read RAW previews, blur / shake / focus / exposure checks, ratings to XMP, folders mode with undo | **done (command line)** |
-| 2 | Faces, closed eyes, eye focus | next |
-| 3 | Duplicates and bursts, best-of-group pick | planned |
-| 4 | Windows app window and first-run settings | planned |
-| 5 | Optional "learn my style" | planned |
-| 6 | Windows installer (.exe) | planned |
+| What | State |
+|---|---|
+| RAW previews, blur / shake / focus / exposure checks, XMP ratings, folders mode with undo | done |
+| Faces (RetinaFace + YuNet), closed eyes, eye focus; main subject when there is no face | done |
+| Duplicates and bursts, best-of-group pick, "Keep best N" | done |
+| Windows app, offline client gallery export | done |
+| Teach me: learns your taste from past kept / rejected photos, and asks why for rejects it cannot explain | done |
+| Windows installer (.exe), built and self-tested on GitHub Actions | done |
+| Benchmark on real shoots | next |
+
+### Teach me
+
+1. Add folders of photos you kept and photos you rejected in past shoots.
+2. PickPerfect explains each reject by itself when it can (blur, closed eyes, soft face, exposure, duplicate).
+3. For rejects it cannot explain, it asks "Why did you reject this one?". Answer with a button
+   (bad expression, looking away, bad pose, something blocking, framing, background, no moment) or in your own words.
+4. Each reason becomes a check. In a normal cull there are no questions: photos that look like your rejects
+   for a reason go to Review (or Reject, once it has seen 30+ examples and is very sure), with the reason shown.
 
 ## The app
 

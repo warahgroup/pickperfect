@@ -98,7 +98,18 @@ def _subject_verdict(v: "Verdict", m: dict, preset: Preset, subj_median: float |
         v.worsen(REVIEW, f"the main subject ({what}) is slightly soft")
 
 
-def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) -> dict[str, Verdict]:
+def _reasons_verdict(v: "Verdict", m: dict, reason_model) -> None:
+    """Your own reasons, learned during Teach me."""
+    from .reasons import CLASSIFIER_REJECT, MIN_FOR_REJECT, reason_label
+
+    for key, strength, how in reason_model.explain(m):
+        label = reason_label(key).lower()
+        check = next((c for c in reason_model.checks if c.key == key), None)
+        sure = how == "classifier" and strength >= CLASSIFIER_REJECT and check is not None and check.examples >= MIN_FOR_REJECT
+        v.worsen(REJECT if sure else REVIEW, f"looks like photos you rejected for: {label}")
+
+
+def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, reason_model=None) -> dict[str, Verdict]:
     """measurements: path -> TechnicalResult.as_dict(). Judged as one shoot."""
     if not measurements:
         return {}
@@ -135,6 +146,8 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None) 
                 v.taste = round(float(style_model.p_keep(f[None])[0]), 3)
                 if v.verdict == KEEP and v.taste < TASTE_REVIEW_BELOW:
                     v.worsen(REVIEW, f"not your usual style (taste match {v.taste:.0%})")
+        if reason_model is not None:
+            _reasons_verdict(v, m, reason_model)
         out[path] = v
     _apply_groups(out, measurements)
     return out

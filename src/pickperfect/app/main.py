@@ -14,7 +14,7 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRu
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
@@ -300,13 +300,15 @@ class GalleryWorker(QObject):
 
 
 class TeachWorker(QObject):
+    """Step 1 (analyse the examples and find the puzzling rejects) or step 3 (train)."""
+
     progress = Signal(int, int)
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, kept: list[Path], rejected: list[Path]):
+    def __init__(self, kept: list[Path] | None = None, rejected: list[Path] | None = None, step: str = "analyse"):
         super().__init__()
-        self.kept, self.rejected = kept, rejected
+        self.kept, self.rejected, self.step = kept or [], rejected or [], step
         self._stop = False
 
     def stop(self):
@@ -316,13 +318,227 @@ class TeachWorker(QObject):
         from .. import style
 
         try:
-            model = style.teach(self.kept, self.rejected, progress=lambda d, t: self.progress.emit(d, t),
-                                cancel=lambda: self._stop)
-            self.finished.emit(model)
+            if self.step == "analyse":
+                style.analyse_examples(self.kept, self.rejected, progress=lambda d, t: self.progress.emit(d, t),
+                                       cancel=lambda: self._stop)
+                if self._stop:
+                    self.finished.emit([])
+                    return
+                style.train_from_store()   # a first guess, used to order the questions
+                self.finished.emit(style.questions())
+            else:
+                model, _ = style.train_all()
+                self.finished.emit(model)
         except ValueError as e:
             self.failed.emit(str(e))
         except Exception:
             self.failed.emit("Something went wrong while learning.\n\n" + traceback.format_exc(limit=3))
+
+
+def _preview_image(path: str, long_side: int = 1400) -> QImage:
+    """A photo's preview as a QImage (works for RAW files too)."""
+    import cv2
+
+    from ..imageio import load_for_analysis
+
+    bgr = load_for_analysis(path).bgr
+    h, w = bgr.shape[:2]
+    k = long_side / max(h, w)
+    if k < 1:
+        bgr = cv2.resize(bgr, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    h, w = rgb.shape[:2]
+    return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+
+
+class PreviewLoader(QRunnable):
+    def __init__(self, path: str, sink: "ThumbSink"):
+        super().__init__()
+        self.path, self.sink = path, sink
+
+    def run(self) -> None:
+        try:
+            img = _preview_image(self.path)
+        except Exception:
+            img = QImage()
+        self.sink.loaded.emit(self.path, img)
+
+
+class QuestionDialog(QDialog):
+    """Teach me, step 2: "Why did you reject this one?" for photos the app
+    could not explain by itself. Only asked while learning, never during a cull."""
+
+    def __init__(self, paths: list[str], parent=None):
+        super().__init__(parent)
+        from .. import style
+        from ..reasons import QUICK_REASONS, reason_label
+
+        self.style, self.paths, self.i = style, paths, 0
+        self.answers: dict[str, str] = {}
+        self.images: dict[str, QImage] = {}
+        self.unreadable: set[str] = set()
+        self.setWindowTitle("Why did you reject these?")
+        self.setMinimumSize(980, 760)
+        self.setStyleSheet(f"QDialog {{ background: {theme.BG}; }} QLineEdit {{ background: {theme.CARD}; "
+                           f"color: {theme.TEXT}; border: 1px solid {theme.BORDER}; border-radius: 8px; "
+                           f"padding: 8px 10px; }} QLineEdit:focus {{ border-color: {theme.ACCENT}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(10)
+        self.head = _label("", "h2")
+        lay.addWidget(self.head)
+        lay.addWidget(_label("PickPerfect could not tell by itself why you rejected this photo. Tell it once, "
+                             "and it will look for the same thing in your future shoots. These questions only "
+                             "come up while it is learning, never when you cull a shoot.", "muted", wrap=True))
+        self.photo = QLabel()
+        self.photo.setAlignment(Qt.AlignCenter)
+        self.photo.setMinimumHeight(380)
+        self.photo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.photo, 1)
+        self.name = _label("", "muted")
+        self.name.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.name)
+
+        quick = QGridLayout()
+        quick.setSpacing(8)
+        keys = list(QUICK_REASONS)
+        for n, key in enumerate(keys):
+            b = QPushButton(f"{n + 1 if n < 9 else ''}  {QUICK_REASONS[key][0]}".strip())
+            b.clicked.connect(lambda _=False, k=key: self._answer(k))
+            if n < 9:
+                b.setShortcut(QKeySequence(str(n + 1)))
+            quick.addWidget(b, n // 4, n % 4)
+        lay.addLayout(quick)
+
+        # the photographer's own reasons from earlier answers, ready to reuse
+        own = sorted({r for r in style_answers() if r.startswith("custom:")})[:8]
+        self.own_row = QHBoxLayout()
+        self.own_keys: set[str] = set()
+        self.own_title = _label("Your own reasons:", "muted")
+        self.own_title.hide()
+        self.own_row.addWidget(self.own_title)
+        self.own_row.addStretch()
+        for key in own:
+            self._add_own(key)
+        lay.addLayout(self.own_row)
+
+        typed = QHBoxLayout()
+        self.text = QLineEdit()
+        self.text.setPlaceholderText("Or type your own reason, e.g. \"bride not in the photo\" or \"flash did not fire\"")
+        self.text.returnPressed.connect(self._typed)
+        use = QPushButton("Use my words")
+        use.clicked.connect(self._typed)
+        typed.addWidget(self.text, 1)
+        typed.addWidget(use)
+        lay.addLayout(typed)
+
+        nav = QHBoxLayout()
+        self.back = QPushButton("← Back")
+        self.back.clicked.connect(self._back)
+        skip = QPushButton("Not sure / skip")
+        skip.setShortcut(QKeySequence("S"))
+        skip.clicked.connect(lambda: self._answer("skip"))
+        done = QPushButton("Finish and learn")
+        done.setObjectName("primary")
+        done.clicked.connect(self.accept)
+        nav.addWidget(self.back)
+        nav.addStretch()
+        nav.addWidget(skip)
+        nav.addWidget(done)
+        lay.addLayout(nav)
+
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(2)
+        self.sink = ThumbSink()
+        self.sink.loaded.connect(self._loaded)
+        self._show()
+
+    def _add_own(self, key: str):
+        from ..reasons import reason_label
+
+        if key in self.own_keys:
+            return
+        self.own_keys.add(key)
+        b = QPushButton(reason_label(key))
+        b.clicked.connect(lambda _=False, k=key: self._answer(k))
+        self.own_title.show()
+        self.own_row.insertWidget(self.own_row.count() - 1, b)   # before the stretch
+
+    def _request(self, i: int):
+        if 0 <= i < len(self.paths) and self.paths[i] not in self.images:
+            self.images[self.paths[i]] = QImage()   # mark as loading
+            self.pool.start(PreviewLoader(self.paths[i], self.sink))
+
+    def _loaded(self, path: str, img: QImage):
+        self.images[path] = img
+        if img.isNull():
+            self.unreadable.add(path)
+        if self.i < len(self.paths) and self.paths[self.i] == path:
+            self._paint()
+
+    def _paint(self):
+        img = self.images.get(self.paths[self.i])
+        if img is None or img.isNull():
+            self.photo.setText("This photo could not be shown. Press Skip."
+                               if self.paths[self.i] in self.unreadable else "Loading…")
+            return
+        pm = QPixmap.fromImage(img).scaled(self.photo.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.photo.setPixmap(pm)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.i < len(self.paths):
+            self._paint()
+
+    def _show(self):
+        if self.i >= len(self.paths):
+            self.accept()
+            return
+        path = self.paths[self.i]
+        self.head.setText(f"Why did you reject this one?   {self.i + 1} of {len(self.paths)}")
+        self.name.setText(Path(path).name)
+        self.back.setEnabled(self.i > 0)
+        self.text.clear()
+        for j in (self.i, self.i + 1, self.i + 2):
+            self._request(j)
+        self._paint()
+
+    def _answer(self, key: str):
+        path = self.paths[self.i]
+        self.style.save_answer(path, key)
+        self.answers[path] = key
+        if key.startswith("custom:"):
+            self._add_own(key)
+        self.i += 1
+        self._show()
+
+    def _typed(self):
+        from ..reasons import custom_key
+
+        t = self.text.text().strip()
+        if len(t) >= 3:
+            self._answer(custom_key(t))
+
+    def _back(self):
+        if self.i > 0:
+            self.i -= 1
+            self.style.save_answer(self.paths[self.i], None)
+            self.answers.pop(self.paths[self.i], None)
+            self._show()
+
+    def done(self, r):
+        self.pool.clear()
+        super().done(r)
+
+
+def style_answers() -> list[str]:
+    from .. import style
+
+    store = style.TeachStore()
+    try:
+        return list(store.answers().values())
+    finally:
+        store.close()
 
 
 class TeachDialog(QDialog):
@@ -341,6 +557,8 @@ class TeachDialog(QDialog):
         lay.addWidget(_label("Teach me your style", "h2"))
         lay.addWidget(_label("Show PickPerfect photos you kept and photos you threw away in past shoots. "
                              "It learns what you like, on this PC only, and uses it to pick the best of every burst. "
+                             "When it cannot tell why you rejected a photo, it asks you, so it can catch "
+                             "the same thing in future shoots by itself. "
                              f"Aim for at least {style.GOOD_PER_SIDE} of each.", "muted", wrap=True))
         cols = QHBoxLayout()
         self.kept = self._column(cols, "Photos I kept", "Add a folder of kept photos")
@@ -356,6 +574,10 @@ class TeachDialog(QDialog):
         self.reset_btn = QPushButton("Forget what it learned")
         self.reset_btn.clicked.connect(self._reset)
         btns.addWidget(self.reset_btn)
+        self.ask_btn = QPushButton("Answer questions")
+        self.ask_btn.setToolTip("Tell PickPerfect why you rejected the photos it could not explain")
+        self.ask_btn.clicked.connect(self._ask)
+        btns.addWidget(self.ask_btn)
         btns.addStretch()
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
@@ -391,12 +613,20 @@ class TeachDialog(QDialog):
         m = style.StyleModel.load()
         if m:
             i = m.info
-            self.status.setText(f"Already learned from {i['kept']:,} kept and {i['rejected']:,} rejected photos "
-                                f"({i['trained_at']}). On {i['holdout']:,} photos it had not seen, it agreed with you "
-                                f"{i['holdout_balanced_accuracy']:.0%} of the time. Add more folders to improve it.")
+            text = (f"Already learned from {i['kept']:,} kept and {i['rejected']:,} rejected photos "
+                    f"({i['trained_at']}). On {i['holdout']:,} photos it had not seen, it agreed with you "
+                    f"{i['holdout_balanced_accuracy']:.0%} of the time. Add more folders to improve it.")
+            learned = i.get("reasons") or {}
+            if learned:
+                from ..reasons import reason_label
+
+                text += "\n\nYour reasons it now looks for: " + ", ".join(
+                    f"{reason_label(k).lower()} ({n})" for k, n in sorted(learned.items(), key=lambda kv: -kv[1]))
+            self.status.setText(text)
         else:
             self.status.setText("Not trained yet.")
         self.reset_btn.setEnabled(m is not None)
+        self.ask_btn.setEnabled(m is not None)
 
     def _paths(self, lst: QListWidget) -> list[Path]:
         return [Path(lst.item(i).text()) for i in range(lst.count())]
@@ -406,21 +636,47 @@ class TeachDialog(QDialog):
         if not kept or not rejected:
             QMessageBox.information(self, APP_NAME, "Add at least one folder of kept photos and one of rejected photos.")
             return
+        self.status.setText("Looking at your photos… this can take a while for thousands of photos.")
+        self._run(TeachWorker(kept, rejected, "analyse"), self._analysed)
+
+    def _ask(self):
+        from .. import style
+
+        try:
+            qs = style.questions()
+        except Exception:
+            qs = []
+        if not qs:
+            QMessageBox.information(self, APP_NAME, "No questions right now: PickPerfect can explain all your "
+                                                    "rejected photos, or you answered them already.")
+            return
+        self._analysed(qs)
+
+    def _run(self, worker: "TeachWorker", done):
         self.train_btn.setEnabled(False)
+        self.ask_btn.setEnabled(False)
         self.bar.show()
         self.bar.setRange(0, 0)
-        self.status.setText("Looking at your photos… this can take a while for thousands of photos.")
         self.thread = QThread()
-        self.worker = TeachWorker(kept, rejected)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(lambda d, t: (self.bar.setRange(0, max(t, 1)), self.bar.setValue(d),
-                                                   self.status.setText(f"Looking at your photos: {d:,} of {t:,}")))
-        self.worker.finished.connect(self._done)
-        self.worker.failed.connect(self._failed)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.failed.connect(self.thread.quit)
+        self.worker = worker
+        worker.moveToThread(self.thread)
+        self.thread.started.connect(worker.run)
+        worker.progress.connect(lambda d, t: (self.bar.setRange(0, max(t, 1)), self.bar.setValue(d),
+                                              self.status.setText(f"Looking at your photos: {d:,} of {t:,}")))
+        worker.finished.connect(done)
+        worker.failed.connect(self._failed)
+        worker.finished.connect(self.thread.quit)
+        worker.failed.connect(self.thread.quit)
         self.thread.start()
+
+    def _analysed(self, questions):
+        self.bar.hide()
+        if self.worker and self.worker._stop:
+            return
+        if questions:
+            QuestionDialog(questions, self).exec()
+        self.status.setText("Learning your style and your reasons…")
+        self._run(TeachWorker(step="train"), self._done)
 
     def _done(self, _model):
         self.bar.hide()
@@ -430,6 +686,7 @@ class TeachDialog(QDialog):
     def _failed(self, msg: str):
         self.bar.hide()
         self.train_btn.setEnabled(True)
+        self.ask_btn.setEnabled(True)
         self.status.setText(msg)
 
     def _reset(self):
@@ -437,7 +694,10 @@ class TeachDialog(QDialog):
 
         if QMessageBox.question(self, APP_NAME, "Forget everything PickPerfect learned about your style?") == QMessageBox.Yes:
             style.model_file().unlink(missing_ok=True)
-            style.TeachStore().reset()
+            (style.data_dir() / "reasons.npz").unlink(missing_ok=True)
+            store = style.TeachStore()
+            store.reset()
+            store.close()
             self._show_current()
 
     def reject(self):

@@ -169,6 +169,22 @@ class TeachStore:
     def __init__(self):
         self.db = sqlite3.connect(data_dir() / "teach.db")
         self.db.execute("CREATE TABLE IF NOT EXISTS t (path TEXT PRIMARY KEY, label INT, size INT, mtime REAL, m TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS answers (path TEXT PRIMARY KEY, reason TEXT)")
+
+    def set_answer(self, path: str, reason: str | None) -> None:
+        if reason:
+            self.db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)", (path, reason))
+        else:
+            self.db.execute("DELETE FROM answers WHERE path=?", (path,))
+
+    def answers(self) -> dict[str, str]:
+        return dict(self.db.execute("SELECT path, reason FROM answers"))
+
+    def split(self) -> tuple[dict[str, dict], dict[str, dict]]:
+        keeps, rejects = {}, {}
+        for path, label, m in self.all():
+            (keeps if label == 1 else rejects)[path] = m
+        return keeps, rejects
 
     def known(self, p: Path) -> bool:
         st = p.stat()
@@ -193,6 +209,7 @@ class TeachStore:
 
     def reset(self) -> None:
         self.db.execute("DELETE FROM t")
+        self.db.execute("DELETE FROM answers")
         self.db.commit()
 
     def commit(self) -> None:
@@ -218,6 +235,18 @@ def teach(
     workers: int | None = None,
 ) -> StyleModel:
     """Analyse the example folders, then train and save the style model."""
+    analyse_examples(kept, rejected, progress, cancel, workers)
+    return train_from_store()
+
+
+def analyse_examples(
+    kept: list[Path],
+    rejected: list[Path],
+    progress: Callable[[int, int], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    workers: int | None = None,
+) -> tuple[int, int]:
+    """Step 1 of Teach me: measure every example photo (cached between runs)."""
     import multiprocessing
 
     from .scan import measure_one
@@ -254,10 +283,52 @@ def teach(
                     store.commit()
                 if progress:
                     progress(done, len(jobs))
-    store.commit()
-    model = train_from_store(store)
+    counts = store.counts()
     store.close()
-    return model
+    return counts
+
+
+def questions(limit: int = 40) -> list[str]:
+    """Step 2: rejected examples the app cannot explain by itself."""
+    from .reasons import pick_questions
+
+    store = TeachStore()
+    keeps, rejects = store.split()
+    answered = store.answers()
+    store.close()
+    todo = {p: m for p, m in rejects.items() if p not in answered}
+    return pick_questions(todo, keeps, StyleModel.load(), limit)
+
+
+def save_answer(path: str, reason: str | None) -> None:
+    store = TeachStore()
+    store.set_answer(path, reason)
+    store.close()
+
+
+def train_all() -> tuple[StyleModel, "object"]:
+    """Step 3: train the style model and the per-reason checks."""
+    from .reasons import auto_reason, train_reasons
+
+    model = train_from_store()
+    store = TeachStore()
+    keeps, rejects = store.split()
+    by_reason: dict[str, list[str]] = {}
+    for path, reason in store.answers().items():
+        if reason and reason != "skip":
+            by_reason.setdefault(reason, []).append(path)
+    for path, m in rejects.items():   # what the app explained itself also teaches the reason checks
+        r = auto_reason(m)
+        if r and path not in store.answers():
+            by_reason.setdefault(r, []).append(path)
+    store.close()
+    # technical reasons are already checked precisely; only learn the "taste" reasons
+    taste = {k: v for k, v in by_reason.items() if k not in ("blur", "eyes", "exposure", "duplicate")}
+    rm = train_reasons(taste, rejects, keeps)
+    rm.save()
+    model.info["reasons"] = {c.key: c.examples for c in rm.checks}
+    model.save()
+    return model, rm
 
 
 def train_from_store(store: TeachStore | None = None) -> StyleModel:

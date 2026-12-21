@@ -256,12 +256,14 @@ def scan(
                     progress(done, len(files), key)
     cache.close()
 
-    style_model = None
+    style_model = reason_model = None
     if use_style:
+        from .reasons import ReasonModel
         from .style import StyleModel
 
         style_model = StyleModel.load()
-    verdicts = decide_all(measurements, preset, style_model)
+        reason_model = ReasonModel.load()
+    verdicts = decide_all(measurements, preset, style_model, reason_model)
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
 
 

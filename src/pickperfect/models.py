@@ -61,6 +61,18 @@ MODELS: dict[str, ModelFile] = {
             "48b9502c04be895713efc0579c8904e69a97b3e03413a2f5aab1bdecda7e36ff",
             "Apache 2.0 (Roboflow RF-DETR base, ONNX export by onnx-community)",
         ),
+        ModelFile(
+            "siglip2_text_int8.onnx",
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/text_model_int8.onnx",
+            "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+            "Apache 2.0 (Google SigLIP 2 text encoder, ONNX export by onnx-community)",
+        ),
+        ModelFile(
+            "siglip2_tokenizer.json",
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/tokenizer.json",
+            "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+            "Apache 2.0 (Gemma tokenizer as used by SigLIP 2)",
+        ),
     ]
 }
 
