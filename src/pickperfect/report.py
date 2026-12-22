@@ -11,7 +11,7 @@ import datetime as _dt
 import html
 from pathlib import Path
 
-from .decide import KEEP, REJECT, REVIEW, people_summary, why_summary
+from .decide import DUPLICATE, KEEP, REJECT, REVIEW, people_summary, why_summary
 
 
 def _rows(pairs) -> str:
@@ -24,7 +24,7 @@ def write_shoot_report(result, final: dict[str, str] | None = None, kind: str = 
 
     final = final or {}
     eff = {p: final.get(p, v.verdict) for p, v in result.verdicts.items()}
-    c = {k: sum(1 for v in eff.values() if v == k) for k in (KEEP, REVIEW, REJECT)}
+    c = {k: sum(1 for v in eff.values() if v == k) for k in (KEEP, REVIEW, DUPLICATE, REJECT)}
     total = len(result.verdicts) + len(result.errors)
     first, last = photo_dates(result.measurements)
     stars: dict[str, list[str]] = {}
@@ -57,7 +57,7 @@ td.n{{text-align:right;width:120px}}.k{{color:#1e9e5a}}.r{{color:#e8711f}}.x{{co
 <p class=m>Shoot type: {html.escape(kind)} · photos taken {first or '?'}{f' to {last}' if last and last != first else ''} ·
 report made {_dt.datetime.now().strftime('%d %b %Y %H:%M')} · PickPerfect</p>
 <div class=cards><div class=card><b>{total:,}</b>photos</div><div class="card k"><b>{c[KEEP]:,}</b>Keep</div>
-<div class="card r"><b>{c[REVIEW]:,}</b>Review</div><div class="card x"><b>{c[REJECT]:,}</b>Reject</div>
+<div class="card r"><b>{c[REVIEW]:,}</b>Review</div><div class=card><b>{c[DUPLICATE]:,}</b>Duplicate review</div><div class="card x"><b>{c[REJECT]:,}</b>Reject</div>
 <div class=card><b>{sum(len(v) for v in stars.values()):,}</b>⭐ very important</div></div>
 {f'<p class=x>{len(result.errors):,} files could not be read: see report.csv.</p>' if result.errors else ''}
 <h2>Why photos were rejected</h2><table>{_rows((k, pct(n)) for k, n in why) or '<tr><td>None</td></tr>'}</table>

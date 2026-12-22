@@ -43,7 +43,7 @@ def test_why_summary_and_rescue():
         "e": Verdict(REVIEW, ["Tilted frame: horizon 3° off"]),
     }
     assert dict(why_summary(vs)) == {"Blink": 2, "Camera shake": 1}
-    assert reason_category("weaker duplicate of IMG_1.jpg") == "Weaker duplicate"
+    assert reason_category("Duplicate: similar to IMG_1.jpg") == "Similar frame"
     assert rescue_candidates(vs) == ["b"]                   # best frame of a fully rejected burst
     assert rescue_candidates(vs, {"a": KEEP}) == []         # the photographer already chose
 

@@ -1,6 +1,6 @@
 """Arrange a shoot the way the photographer asked:
 
-    <shoot>/2026-12-14/Day/Keep, Day/Reject, Night/Keep, Night/Reject
+    <shoot>/2026-12-14/Day/Keep, Day/Duplicates, Day/Reject, Night/...
     <shoot>/Important/...   the ⭐ very important photos again, as hard links (no extra space)
     <shoot>/Videos/...      every video of the shoot in one folder
 
@@ -20,14 +20,14 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .decide import KEEP, REJECT, REVIEW
+from .decide import DUPLICATE, KEEP, REJECT, REVIEW
 
 DAY_STARTS = 5           # hour; before this a photo belongs to the night before
 IMPORTANT_DIR = "Important"
 VIDEOS_DIR = "Videos"
 NO_DATE_DIR = "No date"
 PART_NAMES = ("Day", "Night")
-VERDICT_DIRS = {KEEP: "Keep", REVIEW: "Keep", REJECT: "Reject"}   # Review stays with Keep: nothing good is hidden
+VERDICT_DIRS = {KEEP: "Keep", REVIEW: "Keep", DUPLICATE: "Duplicates", REJECT: "Reject"}   # Review stays with Keep
 LINK_MARK = ".pickperfect-links"
 
 
@@ -47,6 +47,7 @@ class Section:
     part: str                                  # Day | Night | ""
     keep: int = 0
     reject: int = 0
+    duplicates: int = 0
     important: int = 0
     couple: int = 0                            # kept photos with both the bride and groom
 
@@ -126,11 +127,13 @@ def make_layout(folder: Path, measurements: dict[str, dict], verdicts: dict, fin
         dest[p] = where / VERDICT_DIRS.get(v, "Keep")
         if VERDICT_DIRS.get(v) == "Reject":
             sec.reject += 1
+        elif v == DUPLICATE:
+            sec.duplicates += 1
         else:
             sec.keep += 1
             if p in both:
                 sec.couple += 1
-        if getattr(verdicts[p], "star", None) and VERDICT_DIRS.get(v) != "Reject":
+        if getattr(verdicts[p], "star", None) and VERDICT_DIRS.get(v) == "Keep":
             important.append(p)
             sec.important += 1
 
@@ -230,7 +233,7 @@ def _link_important(plan: LayoutPlan, log, mapping: dict[str, str]) -> tuple[int
                             "They take no extra space: deleting one here does not delete the photo.\n")
         for p in plan.important:
             src = Path(mapping.get(p, p))
-            date = src.parent.parent.parent.name if src.parent.name in ("Keep", "Reject") else ""
+            date = src.parent.parent.parent.name if src.parent.name in ("Keep", "Duplicates", "Reject") else ""
             d = root / date if date and date != plan.folder.name else root
             log.mkdir(d)
             dest = d / src.name

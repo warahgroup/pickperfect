@@ -57,7 +57,9 @@ def describe(e: dict) -> str:
     """One line for the History window."""
     a = e.get("action")
     if a == "cull":
-        d = f"{e.get('keep', 0):,} keep · {e.get('review', 0):,} review · {e.get('reject', 0):,} reject"
+        d = (f"{e.get('keep', 0):,} keep · {e.get('review', 0):,} review"
+             + (f" · {e['duplicate']:,} duplicates" if e.get("duplicate") else "")
+             + f" · {e.get('reject', 0):,} reject")
         if e.get("important"):
             d += f" · ⭐ {e['important']:,}"
         if e.get("unreadable"):

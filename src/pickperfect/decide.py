@@ -13,12 +13,18 @@ from statistics import median
 
 from .presets import Preset
 
-KEEP, REVIEW, REJECT = "keep", "review", "reject"
-_ORDER = {KEEP: 0, REVIEW: 1, REJECT: 2}
+KEEP, REVIEW, DUPLICATE, REJECT = "keep", "review", "duplicate", "reject"
+VERDICTS = (KEEP, REVIEW, DUPLICATE, REJECT)
+_ORDER = {KEEP: 0, REVIEW: 1, DUPLICATE: 2, REJECT: 3}
+_TIER = {KEEP: 0, REVIEW: 1, DUPLICATE: 1, REJECT: 2}     # for ranking frames inside a group
 
 # What each verdict becomes in Lightroom / Capture One / darktable
-RATING = {KEEP: 3, REVIEW: 2, REJECT: -1}   # -1 = "Rejected" flag in Lightroom and darktable
-LABEL = {KEEP: "Green", REVIEW: "Yellow", REJECT: "Red"}
+RATING = {KEEP: 3, REVIEW: 2, DUPLICATE: 1, REJECT: -1}   # -1 = "Rejected" flag in Lightroom and darktable
+LABEL = {KEEP: "Green", REVIEW: "Yellow", DUPLICATE: "Blue", REJECT: "Red"}
+
+# The order photos are judged in. A photo is removed at the first stage it fails,
+# and the app shows which stage that was.
+STAGES = ("Exposure", "Focus", "Eyes and faces", "Moment", "Similar frames")
 
 
 @dataclass
@@ -32,6 +38,9 @@ class Verdict:
     taste: float | None = None     # 0..1, from the "learn my style" model
     star: str | None = None        # ⭐ very important moment (never rejected automatically)
     notes: list[str] = field(default_factory=list)   # what was checked and is fine, in photographer terms
+    stage: str | None = None       # the stage that removed or flagged it (see STAGES)
+    group_rank: int = 0            # 1 = best of its group of similar frames
+    moment: float | None = None    # the moment judge's z-score in this shoot (0 = typical)
 
     def worsen(self, to: str, reason: str) -> None:
         if _ORDER[to] > _ORDER[self.verdict]:
@@ -177,34 +186,63 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
 
 
 FACE_BLOWN_REVIEW = 0.20      # a fifth of the skin pure white
+FACE_BLOWN_REJECT = 0.35
 FACE_BRIGHT_REVIEW = 225      # mean face brightness (0-255)
-FACE_DARK_REVIEW = 35
+FACE_BRIGHT_REJECT = 240
+FACE_DARK_REVIEW = 40
+FACE_DARK_REJECT = 25
 WHOLE_FRAME_WASHED = 0.45
+FLAT_REJECT, FLAT_REVIEW = 0.22, 0.32      # tonal range (95th - 5th percentile)
+MUTED = 0.12                               # colour saturation that reads as grey
+UNLIT_P99 = 150                            # brightest 1% below this: nothing in the frame is properly lit
 
 
 def _exposure_verdict(v: "Verdict", m: dict, preset: Preset) -> None:
-    """With people, exposure is judged on their faces (a white backdrop or stage
+    """Stage 1. With people, exposure is judged on their faces (a white backdrop or stage
     light behind them is not a mistake). Without people, on the whole frame."""
     lit = [f for _, f in _main_faces(m) if f.get("luma") is not None]
     iso = (m.get("shot") or {}).get("iso")
+    contrast, sat = m.get("contrast", 0.5), m.get("saturation", 0.3)
     if lit:
         blown = max(f.get("blown") or 0.0 for f in lit)
         bright = max(f["luma"] for f in lit)
         dark = min(f["luma"] for f in lit)
-        if blown > FACE_BLOWN_REVIEW or bright > FACE_BRIGHT_REVIEW:
+        if blown > FACE_BLOWN_REJECT or bright > FACE_BRIGHT_REJECT:
+            v.worsen(REJECT, f"Overexposed skin: {blown:.0%} of the face is clipped to pure white "
+                             f"(about {_ev(bright):+.1f} EV off; clipped skin cannot be recovered in editing)")
+        elif blown > FACE_BLOWN_REVIEW or bright > FACE_BRIGHT_REVIEW:
             v.worsen(REVIEW, f"Overexposed skin: {blown:.0%} of the face is clipped to pure white "
-                             f"(about {_ev(bright):+.1f} EV needed; clipped skin cannot be recovered)")
+                             f"(about {_ev(bright):+.1f} EV needed)")
+        elif dark < FACE_DARK_REJECT:
+            v.worsen(REJECT, f"Underexposed faces: skin at {dark / 255:.0%} brightness, about {_ev(dark):+.1f} EV "
+                             "under; lifting that much leaves muddy, noisy skin"
+                     + (f" at ISO {int(iso)}" if iso else ""))
         elif dark < FACE_DARK_REVIEW:
             v.worsen(REVIEW, f"Underexposed faces: skin at {dark / 255:.0%} brightness, needs about {_ev(dark):+.1f} EV"
                      + (f"; pushing ISO {int(iso)} that far adds noise" if iso and iso >= 1600 else ""))
         if m["highlights_clipped"] > WHOLE_FRAME_WASHED:
             v.worsen(REVIEW, f"Very bright frame: {m['highlights_clipped']:.0%} clipped to pure white")
+        if contrast < FLAT_REJECT and sat < MUTED:
+            v.worsen(REVIEW, f"Flat, dull frame: tonal range only {contrast:.0%} and muted colour (haze, "
+                             "smoke or no light on the scene)")
         return
-    if m["highlights_clipped"] > preset.highlight_review:
-        v.worsen(REVIEW, f"Highlights clipped: {m['highlights_clipped']:.0%} of the frame is pure white with no detail")
-    if m["mean_luma"] < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
-        v.worsen(REVIEW, f"Severely underexposed: about {_ev(m['mean_luma']):+.1f} EV needed, "
+    hi = m["highlights_clipped"]
+    if hi > max(0.35, 2.5 * preset.highlight_review):
+        v.worsen(REJECT, f"Overexposed: {hi:.0%} of the frame is blown to pure white, no detail to recover")
+    elif hi > preset.highlight_review:
+        v.worsen(REVIEW, f"Highlights clipped: {hi:.0%} of the frame is pure white with no detail")
+    luma, p99 = m["mean_luma"], m.get("luma_p99", 255.0)
+    if luma < preset.dark_luma_review and p99 < UNLIT_P99:
+        v.worsen(REJECT, f"Severely underexposed: about {_ev(luma):+.1f} EV under and nothing in the frame is "
+                         "properly lit (no subject to bring back)")
+    elif luma < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
+        v.worsen(REVIEW, f"Severely underexposed: about {_ev(luma):+.1f} EV needed, "
                          f"{m['shadows_clipped']:.0%} of the frame crushed to black")
+    if contrast < FLAT_REJECT and sat < MUTED:
+        v.worsen(REJECT, f"Flat, dull frame: tonal range only {contrast:.0%} and almost no colour; "
+                         "nothing in it stands out")
+    elif contrast < FLAT_REVIEW and luma < 90:
+        v.worsen(REVIEW, f"Dull, murky frame: tonal range {contrast:.0%} and dark ({_ev(luma):+.1f} EV)")
 
 
 TILT_MIN, TILT_MAX, TILT_STRENGTH = 1.5, 10.0, 0.8
@@ -315,13 +353,14 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
     for path, m in measurements.items():
         v = Verdict(KEEP)
         gentle = _gentle(m, noise_median)
-        _focus_verdict(v, m, preset, shoot_median, gentle)
-        _exposure_verdict(v, m, preset)
+        # stage by stage: the first stage that removes or flags a photo is the one shown
+        _staged(v, "Exposure", lambda: _exposure_verdict(v, m, preset))
+        _staged(v, "Focus", lambda: (_focus_verdict(v, m, preset, shoot_median, gentle),
+                                     None if preset.judge_whole_frame else
+                                     _subject_verdict(v, m, preset, subj_median, gentle),
+                                     _frame_verdict(v, m, noise_median)))
         if preset.judge_faces:
-            _faces_verdict(v, m, preset, face_median, gentle)
-        if not preset.judge_whole_frame:
-            _subject_verdict(v, m, preset, subj_median, gentle)
-        _frame_verdict(v, m, noise_median)
+            _staged(v, "Eyes and faces", lambda: _faces_verdict(v, m, preset, face_median, gentle))
         if style_model is not None:
             from .style import features
 
@@ -329,16 +368,94 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
             if f is not None:
                 v.taste = round(float(style_model.p_keep(f[None])[0]), 3)
                 if v.verdict == KEEP and v.taste < TASTE_REVIEW_BELOW:
-                    v.worsen(REVIEW, f"Not your usual style (matches your taste {v.taste:.0%})")
+                    _staged(v, "Moment", lambda: v.worsen(REVIEW, f"Not your usual style (matches your taste "
+                                                                  f"{v.taste:.0%})"))
         if reason_model is not None:
-            _reasons_verdict(v, m, reason_model)
+            _staged(v, "Moment", lambda: _reasons_verdict(v, m, reason_model))
         v.notes = good_notes(m)
         out[path] = v
     view, times = _clock_fixed(measurements)
-    _missed_flash(out, measurements, times)
+    _staged_all(out, "Exposure", lambda: _missed_flash(out, measurements, times))
+    _staged_all(out, "Moment", lambda: _moment_stage(out, measurements, preset))
     _apply_groups(out, view)
     _apply_stars(out, view, preset, times)
     return out
+
+
+def _staged(v: "Verdict", stage: str, run) -> None:
+    before = _ORDER[v.verdict]
+    run()
+    if _ORDER[v.verdict] > before and (v.stage is None or before == _ORDER[KEEP]):
+        v.stage = stage
+
+
+def _staged_all(out: dict[str, "Verdict"], stage: str, run) -> None:
+    before = {p: _ORDER[v.verdict] for p, v in out.items()}
+    run()
+    for p, v in out.items():
+        if _ORDER[v.verdict] > before[p] and (v.stage is None or before[p] == 0):
+            v.stage = stage
+
+
+# ----------------------------------------------------------------- stage 4: the moment
+
+PASSERBY_FACE_MAX = 0.10      # largest face narrower than this share of the frame
+WEAK_MOMENT_Z = -2.0          # clearly weaker than most of this shoot
+VERY_WEAK_MOMENT_Z = -3.0
+
+
+def key_people_photos(measurements: dict[str, dict]) -> set[str] | None:
+    """Photos with one of the shoot's main people in them (the people photographed most:
+    the couple, close family). None when faces could not be recognised."""
+    try:
+        from .arrange import find_people
+
+        people = find_people(measurements, list(measurements))
+    except Exception:
+        return None
+    if not people:
+        return None
+    need = max(5, int(0.02 * len(measurements)))
+    return {p for pr in people if pr.key and len(pr.photos) >= need for p in pr.photos}
+
+
+def _moment_stage(out: dict[str, "Verdict"], measurements: dict[str, dict], preset: Preset) -> None:
+    """Stage 4: is there a moment worth keeping? Unknown people walking past with no
+    expression, the backs of heads, a blocked view, or a frame that is clearly the
+    weakest of the shoot."""
+    from .judge import get_judge
+
+    try:
+        scores = get_judge().score(measurements)
+    except Exception:
+        scores = {}
+    key = key_people_photos(measurements) if preset.judge_faces else None
+    for p, v in out.items():
+        if v.verdict == REJECT:
+            continue
+        m = measurements[p]
+        ms = scores.get(p)
+        if ms is not None:
+            v.moment = ms.z
+        z = ms.z if ms else 0.0
+        faces = m.get("faces") or []
+        n, smiling, _ = people_summary(m)
+        if preset.judge_faces and faces and key is not None:
+            biggest = max(f["box"][2] for f in faces)
+            if p not in key and smiling == 0 and biggest < PASSERBY_FACE_MAX and (
+                    z <= -0.5 or (ms and ms.looks_like in ("strangers walking past", "backs of people's heads"))):
+                v.worsen(REJECT, f"No moment: {'a guest' if n == 1 else f'{n} guests'} passing through the frame, "
+                                 "none of the main people of this shoot, nobody smiling or posing")
+                continue
+        if ms is None:
+            continue
+        if ms.looks_like == "someone blocking the view" and z < -1.0:
+            v.worsen(REVIEW, "Blocked view: someone stands between the camera and the subject")
+        elif z <= VERY_WEAK_MOMENT_Z and ms.looks_like and (key is None or p not in key):
+            v.worsen(REJECT, f"Weak frame: {ms.looks_like}; one of the weakest frames of this shoot")
+        elif z <= WEAK_MOMENT_Z:
+            v.worsen(REVIEW, "Weak frame: " + (f"{ms.looks_like}; " if ms.looks_like else "an in-between shot; ")
+                     + "scores lower than most frames of this shoot")
 
 
 def _clock_fixed(measurements: dict[str, dict]) -> tuple[dict[str, dict], dict[str, float]]:
@@ -374,7 +491,7 @@ def _clock_fixed(measurements: dict[str, dict]) -> tuple[dict[str, dict], dict[s
     return view, times
 
 
-_NOT_TECHNICAL = ("weaker duplicate", "almost as good", "⭐", "Best of")
+_NOT_TECHNICAL = ("Duplicate:", "⭐", "Best of", "Also kept")
 
 
 def _apply_stars(out: dict[str, Verdict], measurements: dict[str, dict], preset: Preset,
@@ -392,6 +509,7 @@ def _apply_stars(out: dict[str, Verdict], measurements: dict[str, dict], preset:
         v.star = star.why
         if v.verdict == REJECT:
             v.verdict = REVIEW
+            v.stage = None
             v.reasons.append(f"⭐ {star.why}: never rejected automatically, please check")
         else:
             v.reasons.insert(0, f"⭐ {star.why}")
@@ -408,11 +526,12 @@ def _apply_stars(out: dict[str, Verdict], measurements: dict[str, dict], preset:
             technical = [r for r in v.reasons if not r.startswith(_NOT_TECHNICAL)]
             if v.verdict == KEEP and not technical:
                 kept += 1
-            elif v.verdict in (REVIEW, REJECT) and not technical and any(
-                    r.startswith("weaker duplicate") or r.startswith("almost as good") for r in v.reasons):
+            elif v.verdict == DUPLICATE and not technical:
                 v.verdict = KEEP
-                v.reasons = [r for r in v.reasons if not r.startswith("weaker duplicate")
-                             and not r.startswith("almost as good")] + ["⭐ also kept: one of the best frames of this moment"]
+                v.stage = None
+                v.best_in_group = True
+                v.reasons = [r for r in v.reasons if not r.startswith("Duplicate:")] + [
+                    "⭐ also kept: one of the best frames of this moment"]
                 kept += 1
 
 
@@ -439,28 +558,50 @@ def _why_best(best: str, members: list[str], measurements: dict[str, dict]) -> s
     return (": " + ", ".join(why)) if why else ""
 
 
+PICK_CLOSE = 0.15          # 2nd / 3rd picks must score within 15% of the best frame
+
+
+def picks_for(size: int) -> int:
+    """How many frames of a group of similar photos are kept."""
+    return 1 if size <= 2 else (2 if size <= 5 else 3)
+
+
 def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> None:
-    from .groups import CLOSE_CALL, find_groups, name, rank_group
+    """Stage 5: similar frames. The best 2-3 of each group are kept; the other good
+    ones go to Duplicate review (nothing good is thrown away)."""
+    from .groups import find_groups, name, rank_group
 
     for gi, members in enumerate(find_groups(measurements)):
-        tiers = {p: _ORDER[out[p].verdict] for p in members}
+        tiers = {p: _TIER[out[p].verdict] for p in members}
         g = rank_group(members, measurements, tiers, {p: out[p].taste for p in members})
-        for p in members:
+        ranked = sorted(members, key=lambda p: -g.scores[p])
+        for r, p in enumerate(ranked, 1):
             v = out[p]
-            v.group, v.group_size, v.score = gi, len(members), round(g.scores[p], 3)
-            v.best_in_group = p == g.best
+            v.group, v.group_size, v.score, v.group_rank = gi, len(members), round(g.scores[p], 3), r
+            v.best_in_group = False
         if len(members) == 1:
+            out[members[0]].best_in_group = True
             continue
-        best_v = out[g.best]
-        best_v.reasons.append(f"Best of {len(members)} similar frames" + _why_best(g.best, members, measurements))
-        for p in members:
-            if p == g.best or out[p].verdict == REJECT:
+        alive = [p for p in ranked if out[p].verdict != REJECT]
+        top = g.scores[ranked[0]]
+        picks = alive[:1] + [p for p in alive[1:picks_for(len(members))]
+                             if (top - g.scores[p]) / max(abs(top), 1e-6) <= PICK_CLOSE
+                             and out[p].verdict == out[alive[0]].verdict]
+        if not picks:
+            continue
+        best = picks[0]
+        for k, p in enumerate(picks):
+            out[p].best_in_group = True
+            out[p].reasons.append((f"Best of {len(members)} similar frames" + _why_best(best, members, measurements))
+                                  if k == 0 else f"Also kept: #{k + 1} of {len(members)} similar frames")
+        for p in alive:
+            if p in picks:
                 continue
-            gap = (g.scores[g.best] - g.scores[p]) / max(abs(g.scores[g.best]), 1e-6)
-            if gap <= CLOSE_CALL and out[p].verdict == best_v.verdict:
-                out[p].worsen(REVIEW, f"almost as good as {name(g.best)}: you choose")
-            else:
-                out[p].worsen(REJECT, f"weaker duplicate of {name(g.best)}")
+            v = out[p]
+            if v.verdict in (KEEP, REVIEW):
+                v.verdict = DUPLICATE
+                v.stage = v.stage or "Similar frames"
+                v.reasons.append(f"Duplicate: similar to {name(best)}, which is sharper / better (kept)")
 
 
 def cull_to_target(verdicts: dict[str, Verdict], target: int, manual: dict[str, str] | None = None) -> dict[str, str]:
@@ -480,7 +621,8 @@ def cull_to_target(verdicts: dict[str, Verdict], target: int, manual: dict[str, 
     chosen = set(pool[:slots])
     changes: dict[str, str] = {}
     for p in pool:
-        new = KEEP if p in chosen else (REVIEW if verdicts[p].verdict == KEEP else verdicts[p].verdict)
+        new = KEEP if p in chosen else (DUPLICATE if verdicts[p].verdict == KEEP and not verdicts[p].best_in_group
+                                        else REVIEW if verdicts[p].verdict == KEEP else verdicts[p].verdict)
         if new != verdicts[p].verdict:
             changes[p] = new
     return changes
@@ -497,7 +639,9 @@ _CATEGORIES = [
     ("Very bright", "Overexposed"), ("Highlights clipped", "Clipped highlights"),
     ("Underexposed", "Underexposed"), ("Severely underexposed", "Underexposed"), ("Tilted", "Tilted"),
     ("Heavy noise", "Noise"), ("Flash did not fire", "Missed flash"), ("Not your usual style", "Not your style"),
-    ("weaker duplicate", "Weaker duplicate"), ("almost as good", "Similar frame"),
+    ("Duplicate:", "Similar frame"), ("No moment", "Passers-by, no moment"), ("Weak frame", "Weak frame"),
+    ("Blocked view", "Blocked view"), ("Flat, dull", "Dull / flat"), ("Dull, murky", "Dull / flat"),
+    ("Overexposed:", "Overexposed"),
 ]
 
 

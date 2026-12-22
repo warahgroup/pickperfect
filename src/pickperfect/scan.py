@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import checks, embeddings, faces, subjects, xmp
-from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
+from .decide import DUPLICATE, LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 12          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 13          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
-FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
+FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", DUPLICATE: "3_Duplicates", REJECT: "4_Reject"}
+OLD_FOLDER_NAMES = ("3_Reject",)      # earlier versions: still skipped and cleaned up
 
 
 LINKS_DIR = "PickPerfect links"       # album / people folders of hard links (same files again)
@@ -30,7 +31,7 @@ SKIP_MARKERS = (".pickperfect-links", ".pickperfect-gallery")
 
 
 def find_images(folder: Path, recursive: bool = False) -> list[Path]:
-    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | {WORK_DIR, LINKS_DIR}
+    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | set(OLD_FOLDER_NAMES) | {WORK_DIR, LINKS_DIR}
     if recursive:
         found: list[Path] = []
         for root, dirs, names in os.walk(folder):
@@ -204,7 +205,7 @@ class ScanResult:
         return len(self.measurements) + len(self.errors) >= self.total
 
     def counts(self) -> dict[str, int]:
-        c = {KEEP: 0, REVIEW: 0, REJECT: 0}
+        c = {KEEP: 0, REVIEW: 0, DUPLICATE: 0, REJECT: 0}
         for v in self.verdicts.values():
             c[v.verdict] += 1
         return c
@@ -702,7 +703,7 @@ def undo_folders(folder: Path | str) -> int:
                 shutil.move(dest, src)
                 back.append((dest, src))
                 n += 1
-    for name in FOLDER_NAMES.values():
+    for name in list(FOLDER_NAMES.values()) + list(OLD_FOLDER_NAMES):
         for d in folder.rglob(name):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()

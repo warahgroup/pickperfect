@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMenu, QStackedWidget, QStyle, QToolButton, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
-from ..decide import KEEP, REJECT, REVIEW
+from ..decide import DUPLICATE, KEEP, REJECT, REVIEW
 from ..presets import PRESETS, get_preset
 from ..scan import (ScanResult, apply_folders, apply_xmp, final_verdict, find_images, has_moves, scan, thumb_path,
                     undo_folders, write_report)
@@ -1234,7 +1234,8 @@ class DetailPanel(QFrame):
         lay.addWidget(self.verdict)
         lay.addWidget(self.reasons)
         btns = QHBoxLayout()
-        for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"), (REJECT, "Reject  (X)", "reject")]:
+        for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"),
+                               (DUPLICATE, "Duplicate  (D)", "duplicate"), (REJECT, "Reject  (X)", "reject")]:
             b = QPushButton(text)
             b.setObjectName(obj)
             b.clicked.connect(lambda _=False, k=key: self.decide.emit(k))
@@ -1244,7 +1245,7 @@ class DetailPanel(QFrame):
         self.closer_btn.setToolTip("Zoom into every face, and compare similar frames side by side.")
         self.closer_btn.clicked.connect(self.closer.emit)
         lay.addWidget(self.closer_btn)
-        self.hint = _label("Arrow keys to move  ·  P / R / X to decide  ·  C to look closer", "muted")
+        self.hint = _label("Arrow keys to move  ·  P / R / D / X to decide  ·  C to look closer", "muted")
         lay.addWidget(self.hint)
 
     def show_item(self, it: "Item | None", pm: QPixmap | None, overridden: bool):
@@ -1323,7 +1324,7 @@ class ResultsPage(QWidget):
         menu.addAction("Shoot report (opens in your browser)", self._report)
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
         menu.addSeparator()
-        menu.addAction("Simple sort into 1_Keep / 2_Review / 3_Reject folders", self._move)
+        menu.addAction("Simple sort into Keep / Review / Duplicates / Reject folders", self._move)
         more.setMenu(menu)
         self.more_btn = more
         top.addWidget(more)
@@ -1334,7 +1335,7 @@ class ResultsPage(QWidget):
 
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
-        self._tab_keys = ["all", KEEP, REVIEW, REJECT]
+        self._tab_keys = ["all", KEEP, REVIEW, DUPLICATE, REJECT]
         for _ in self._tab_keys:
             self.tabs.addTab("")
         self.tabs.currentChanged.connect(lambda i: self._set_filter(self._tab_keys[i]))
@@ -1371,7 +1372,8 @@ class ResultsPage(QWidget):
         a.setShortcut(QKeySequence("C"))
         a.triggered.connect(self._closer)
         self.addAction(a)
-        for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("X", REJECT), ("3", REJECT)]:
+        for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("D", DUPLICATE), ("3", DUPLICATE),
+                             ("X", REJECT), ("4", REJECT)]:
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(lambda _=False, v=verdict: self._decide(v))
@@ -1409,11 +1411,12 @@ class ResultsPage(QWidget):
 
     def _update_counts(self):
         items = self.model.all
-        c = {k: sum(1 for i in items if i.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+        c = {k: sum(1 for i in items if i.verdict == k) for k in (KEEP, REVIEW, DUPLICATE, REJECT)}
         self.tabs.setTabText(0, f"All  {len(items):,}")
         self.tabs.setTabText(1, f"Keep  {c[KEEP]:,}")
         self.tabs.setTabText(2, f"Review  {c[REVIEW]:,}")
-        self.tabs.setTabText(3, f"Reject  {c[REJECT]:,}")
+        self.tabs.setTabText(3, f"Duplicate review  {c[DUPLICATE]:,}")
+        self.tabs.setTabText(4, f"Reject  {c[REJECT]:,}")
         if self.result:
             from ..decide import rescue_candidates, why_summary
 
@@ -1582,7 +1585,7 @@ class ResultsPage(QWidget):
 
             log_event(self.result.folder, "ratings", photos=n)
             QMessageBox.information(
-                self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, "
+                self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, Duplicate = 1 star blue, "
                 "Reject = rejected flag, red.\n\nNew import: Lightroom shows them straight away.\n"
                 "Already in Lightroom: select the photos, then Metadata › Read Metadata from Files.\n\n"
                 "RAW photos get a small .xmp file next to them. For JPGs the rating is written inside the "
@@ -1646,7 +1649,7 @@ class ResultsPage(QWidget):
     def _move(self):
         if not self.result:
             return
-        if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review and 3_Reject folders?\n\n"
+        if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review, 3_Duplicates and 4_Reject folders?\n\n"
                                 "Nothing is deleted. You can move everything back from the same folder later.") != QMessageBox.Yes:
             return
         mapping: dict[str, str] = {}
@@ -1744,10 +1747,10 @@ class MainWindow(QMainWindow):
         try:
             from ..history import log_event, photo_dates
 
-            c = {k: sum(1 for v in res.verdicts.values() if v.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+            c = {k: sum(1 for v in res.verdicts.values() if v.verdict == k) for k in (KEEP, REVIEW, DUPLICATE, REJECT)}
             first, last = photo_dates(res.measurements)
             log_event(res.folder, "cull", photos=len(res.verdicts) + len(res.errors), keep=c[KEEP],
-                      review=c[REVIEW], reject=c[REJECT], unreadable=len(res.errors),
+                      review=c[REVIEW], duplicate=c[DUPLICATE], reject=c[REJECT], unreadable=len(res.errors),
                       important=sum(1 for v in res.verdicts.values() if v.star),
                       photos_from=first, photos_to=last, complete=res.complete,
                       shoot_type=self.worker.shoot if self.worker else None,
