@@ -67,10 +67,9 @@ class ArrangeDialog(QDialog):
         lay.addWidget(_label("Arrange this shoot", "h2"))
         lay.addWidget(_label(
             "Photos are sorted into a folder for each date, then Day and Night (from the time in each photo, "
-            "with all cameras' clocks lined up), then Keep, Duplicates and Reject. Review photos go into Keep, so nothing "
-            "good is hidden. Photos are moved, not copied: no extra space is used, and \"Put photos back\" on "
+            "with all cameras' clocks lined up), then Keep, Review, Duplicates and Reject. Photos are moved, not copied: no extra space is used, and \"Put photos back\" on "
             "the home screen undoes everything.", "muted", wrap=True))
-        self.example_path = _label(f"{result.folder.name}  ›  date  ›  Day, Night  ›  Keep, Duplicates, Reject", "muted")
+        self.example_path = _label(f"{result.folder.name}  ›  date  ›  Day, Night  ›  Keep, Review, Duplicates, Reject", "muted")
         lay.addWidget(self.example_path)
 
         card = QFrame()
@@ -112,8 +111,8 @@ class ArrangeDialog(QDialog):
         opts.addLayout(rrow)
         lay.addWidget(card)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Folder", "Keep", "Duplicates", "Reject", "⭐", "Couple"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["Folder", "Keep", "Review", "Duplicates", "Reject", "⭐", "Couple"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -212,12 +211,12 @@ class ArrangeDialog(QDialog):
         self.bar.setValue(0)
         first = next((s for s in plan.sections if s.date), None)
         if first:
-            self.example_path.setText(f"{plan.folder.name}  ›  {first.date}  ›  Day, Night  ›  Keep, Duplicates, Reject"
+            self.example_path.setText(f"{plan.folder.name}  ›  {first.date}  ›  Day, Night  ›  Keep, Review, Duplicates, Reject"
                                       + ("   ·   Important   ·   Videos" if plan.important or plan.videos else ""))
         self.table.setRowCount(len(plan.sections))
         for r, s in enumerate(plan.sections):
             couple = "" if not plan.couple_found or not s.date else ("✓" if s.couple else "—")
-            for c, val in enumerate([s.title, f"{s.keep:,}", f"{s.duplicates:,}", f"{s.reject:,}", f"{s.important:,}" if s.important else "",
+            for c, val in enumerate([s.title, f"{s.keep:,}", f"{s.review:,}", f"{s.duplicates:,}", f"{s.reject:,}", f"{s.important:,}" if s.important else "",
                                      couple]):
                 it = QTableWidgetItem(val)
                 if c:

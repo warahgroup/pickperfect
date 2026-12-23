@@ -1,6 +1,6 @@
 """Arrange a shoot the way the photographer asked:
 
-    <shoot>/2026-12-14/Day/Keep, Day/Duplicates, Day/Reject, Night/...
+    <shoot>/2026-12-14/Day/Keep, Day/Review, Day/Duplicates, Day/Reject, Night/...
     <shoot>/Important/...   the ⭐ very important photos again, as hard links (no extra space)
     <shoot>/Videos/...      every video of the shoot in one folder
 
@@ -27,7 +27,7 @@ IMPORTANT_DIR = "Important"
 VIDEOS_DIR = "Videos"
 NO_DATE_DIR = "No date"
 PART_NAMES = ("Day", "Night")
-VERDICT_DIRS = {KEEP: "Keep", REVIEW: "Keep", DUPLICATE: "Duplicates", REJECT: "Reject"}   # Review stays with Keep
+VERDICT_DIRS = {KEEP: "Keep", REVIEW: "Review", DUPLICATE: "Duplicates", REJECT: "Reject"}
 LINK_MARK = ".pickperfect-links"
 
 
@@ -46,6 +46,7 @@ class Section:
     date: str                                  # 2026-12-14, or "" when the photo has no time
     part: str                                  # Day | Night | ""
     keep: int = 0
+    review: int = 0
     reject: int = 0
     duplicates: int = 0
     important: int = 0
@@ -129,11 +130,13 @@ def make_layout(folder: Path, measurements: dict[str, dict], verdicts: dict, fin
             sec.reject += 1
         elif v == DUPLICATE:
             sec.duplicates += 1
+        elif v == REVIEW:
+            sec.review += 1
         else:
             sec.keep += 1
             if p in both:
                 sec.couple += 1
-        if getattr(verdicts[p], "star", None) and VERDICT_DIRS.get(v) == "Keep":
+        if getattr(verdicts[p], "star", None) and VERDICT_DIRS.get(v) in ("Keep", "Review"):
             important.append(p)
             sec.important += 1
 
@@ -233,7 +236,7 @@ def _link_important(plan: LayoutPlan, log, mapping: dict[str, str]) -> tuple[int
                             "They take no extra space: deleting one here does not delete the photo.\n")
         for p in plan.important:
             src = Path(mapping.get(p, p))
-            date = src.parent.parent.parent.name if src.parent.name in ("Keep", "Duplicates", "Reject") else ""
+            date = src.parent.parent.parent.name if src.parent.name in ("Keep", "Review", "Duplicates", "Reject") else ""
             d = root / date if date and date != plan.folder.name else root
             log.mkdir(d)
             dest = d / src.name

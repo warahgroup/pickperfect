@@ -37,12 +37,12 @@ def test_layout_moves_links_and_undoes(tmp_path):
     opts = layout.LayoutOptions()
     plan = layout.make_layout(shoot, ms, vs, {}, opts, people=[])
     assert [(s.date, s.part, s.keep, s.reject) for s in plan.sections] == [
-        ("2026-02-14", "Day", 1, 1), ("2026-02-14", "Night", 2, 0), ("2026-02-15", "Day", 1, 0), ("", "", 0, 1)]
+        ("2026-02-14", "Day", 1, 1), ("2026-02-14", "Night", 1, 0), ("2026-02-15", "Day", 1, 0), ("", "", 0, 1)]
     done = layout.apply_layout(plan, opts)
     assert (shoot / "2026-02-14/Day/Keep/a.jpg").exists()
     assert (shoot / "2026-02-14/Day/Keep/a.xmp").exists()          # sidecar travels with it
     assert (shoot / "2026-02-14/Day/Reject/b.jpg").exists()
-    assert (shoot / "2026-02-14/Night/Keep/c.jpg").exists()        # Review goes with Keep
+    assert (shoot / "2026-02-14/Night/Review/c.jpg").exists()      # Review has its own folder
     assert (shoot / "2026-02-14/Night/Keep/d.jpg").exists()        # 2 AM = night before
     assert (shoot / "No date/Reject/f.jpg").exists()
     assert (shoot / "Videos/clip.mp4").exists() and done.videos == 1
