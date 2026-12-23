@@ -389,11 +389,20 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
             v.fix["exposure"] = round(ev, 1)
         if _near(dark, dark_review, 0.15) or _near(bright, FACE_BRIGHT_REVIEW, 0.04):
             v.doubt("face brightness close to the limit")
+        faces_fine = blown <= FACE_BLOWN_REVIEW and bright <= FACE_BRIGHT_REVIEW and dark >= dark_review
         if m["highlights_clipped"] > WHOLE_FRAME_WASHED:
-            v.worsen(REVIEW, f"Very bright frame: {m['highlights_clipped']:.0%} clipped to pure white")
+            if faces_fine:
+                v.notes.append(f"Stage lights / bright backdrop ({m['highlights_clipped']:.0%} of the frame white): "
+                               "faces are well exposed, so it is fine")
+            else:
+                v.worsen(REVIEW, f"Very bright frame: {m['highlights_clipped']:.0%} clipped to pure white")
         # homam smoke, haze and stage LEDs: with well-lit faces a flat frame is the mood, not a fault
-        if contrast < FLAT_REJECT and sat < MUTED and min(f["luma"] for f in lit) < 70:
+        if contrast < FLAT_REJECT and sat < MUTED and dark < 70:
             v.worsen(REVIEW, f"Flat, dull frame: tonal range only {contrast:.0%} and muted colour")
+        elif contrast < FLAT_REVIEW and faces_fine:
+            v.notes.append("Smoke or haze (homam): soft, low-contrast light kept as the mood; faces are clearly lit")
+        elif sat > STAGE_COLOUR and faces_fine:
+            v.notes.append("Coloured stage light: faces judged on brightness, not on the colour cast")
         return
     hi = m["highlights_clipped"]
     if hi > max(0.35, 2.5 * preset.highlight_review):
@@ -416,6 +425,7 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
         v.worsen(REVIEW, f"Dull, murky frame: tonal range {contrast:.0%} and dark ({_ev(luma):+.1f} EV)")
 
 
+STAGE_COLOUR = 0.55          # mean saturation of a frame washed in coloured stage light
 TILT_MIN, TILT_MAX, TILT_STRENGTH = 1.5, 10.0, 0.8
 NOISY_ABS = 9.0              # noise level (0-255 scale) that shows as visible grain
 
