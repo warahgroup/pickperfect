@@ -199,7 +199,8 @@ def _near(value: float, limit: float, band: float = 0.12) -> bool:
     return limit > 0 and abs(value - limit) <= band * limit
 
 
-def make_ctx(measurements: dict[str, dict], preset: Preset, people: bool = True) -> "Ctx":
+def make_ctx(measurements: dict[str, dict], preset: Preset, people: bool = True,
+             key_identities: list[str] | None = None) -> "Ctx":
     c = Ctx()
     c.shoot_median = median(_sharp(m, preset) for m in measurements.values()) or 1e-6
     eyes = [f["eye_sharpness"] for m in measurements.values() for _, f in _main_faces(m)
@@ -223,7 +224,18 @@ def make_ctx(measurements: dict[str, dict], preset: Preset, people: bool = True)
             c.people = find_people(measurements, list(measurements))
         except Exception:
             c.people = []
-        if c.people:
+        if key_identities:
+            # the photographer tapped the main people: their photos are the key photos
+            import numpy as np
+
+            from .arrange import SAME_PERSON
+            from .embeddings import unpack
+
+            chosen = np.stack([unpack(k) for k in key_identities])
+            c.key = {p for p, m in measurements.items()
+                     if any(f.get("identity") and float((chosen @ unpack(f["identity"])).max()) >= SAME_PERSON
+                            for f in m.get("faces") or [])}
+        elif c.people:
             need = max(5, int(0.02 * len(measurements)))
             c.key = {p for pr in c.people if pr.key and len(pr.photos) >= need for p in pr.photos}
             # fair to every skin tone: each person's own usual face brightness
@@ -546,13 +558,13 @@ def quick_verdict(m: dict, preset: Preset, ctx: "Ctx", path: str = "") -> "Verdi
 
 
 def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, reason_model=None,
-               on_stage=None) -> dict[str, Verdict]:
+               on_stage=None, key_identities: list[str] | None = None) -> dict[str, Verdict]:
     """measurements: path -> TechnicalResult.as_dict(). Judged as one shoot."""
     if not measurements:
         return {}
     say = on_stage or (lambda _s: None)
     say("Stages 1-3: light, focus and blinks")
-    ctx = make_ctx(measurements, preset)
+    ctx = make_ctx(measurements, preset, key_identities=key_identities)
     shoot_median, face_median, subj_median, noise_median = ctx.shoot_median, ctx.face_median, ctx.subj_median, \
         ctx.noise_median
     out: dict[str, Verdict] = {}

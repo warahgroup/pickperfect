@@ -357,7 +357,8 @@ def scan(
 
         style_model = StyleModel.load()
         reason_model = ReasonModel.load()
-    verdicts = decide_all(measurements, preset, style_model, reason_model, on_stage=on_stage)
+    verdicts = decide_all(measurements, preset, style_model, reason_model, on_stage=on_stage,
+                          key_identities=load_key_people(folder))
     warnings: list[str] = []
     if preset.key == "wedding":
         try:
@@ -367,6 +368,27 @@ def scan(
         except Exception:
             warnings = []
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files), warnings)
+
+
+KEY_PEOPLE = "key_people.json"
+
+
+def load_key_people(folder: Path) -> list[str]:
+    """Faces the photographer tapped as the main people (bride, groom, family)."""
+    try:
+        import json as _json
+
+        return list(_json.loads((Path(folder) / WORK_DIR / KEY_PEOPLE).read_text(encoding="utf-8")).get("faces", []))
+    except (OSError, ValueError):
+        return []
+
+
+def save_key_people(folder: Path, identities: list[str], names: list[str] | None = None) -> None:
+    import json as _json
+
+    d = Path(folder) / WORK_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / KEY_PEOPLE).write_text(_json.dumps({"faces": identities, "names": names or []}), encoding="utf-8")
 
 
 WORKER_GB = 2.0              # memory one helper needs with all the AI models loaded (measured ~1.8 GB)

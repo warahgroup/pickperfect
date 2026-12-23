@@ -2059,6 +2059,7 @@ class ResultsPage(QWidget):
         menu.addAction("Shoot report (opens in your browser)", self._report)
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
         menu.addSeparator()
+        menu.addAction("Main people (bride, groom, family)…", self._key_people)
         menu.addAction("Second AI settings…", lambda: SecondAIDialog(self).exec())
         menu.addAction("Accuracy: how well it matches you", lambda: AccuracyDialog(
             self.result, len(self.overrides), self).exec())
@@ -2347,6 +2348,32 @@ class ResultsPage(QWidget):
         self.load(self.result, preview=False)
         self._levels = levels
         self._fill_strict_box()
+
+    def _key_people(self):
+        if not self.result:
+            return
+        if KeyPeopleDialog(self.result, self).exec() != QDialog.Accepted:
+            return
+        from ..decide import decide_all
+        from ..reasons import ReasonModel
+        from ..scan import load_key_people
+        from ..style import StyleModel
+
+        style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.result.verdicts = decide_all(self.result.measurements, get_preset(self.kind, self.strictness, style),
+                                              StyleModel.load(), ReasonModel.load(),
+                                              key_identities=load_key_people(self.result.folder))
+            try:
+                from ..extras import coverage_warnings
+
+                self.result.warnings = coverage_warnings(self.result.measurements, self.result.verdicts)
+            except Exception:
+                pass
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.load(self.result)
 
     def _video_stills(self):
         from ..videostills import OUT_DIR, make_stills
@@ -2756,6 +2783,97 @@ def _sleep_pc() -> None:
         pass
 
 
+class KeyPeopleDialog(QDialog):
+    """Tap the main people (bride, groom, close family). Their photos count as key photos:
+    never called "strangers", and checked for coverage."""
+
+    def __init__(self, result, parent=None):
+        from ..arrange import find_people
+        from ..scan import load_key_people
+
+        super().__init__(parent)
+        self.result = result
+        self.setWindowTitle(f"{APP_NAME} · Main people")
+        self.resize(900, 640)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("Tap the main people", "h2"))
+        lay.addWidget(_label("Bride, groom and close family. Photos with them are never called strangers, and you "
+                             "are warned if one of them has few kept photos.", "muted", wrap=True))
+        self.setStyleSheet(f"QToolButton {{ border: 2px solid {theme.BORDER}; border-radius: 10px; padding: 6px; }}"
+                           f"QToolButton:checked {{ border: 3px solid {theme.ACCENT}; background: {theme.CARD}; }}")
+        self.people = find_people(result.measurements, list(result.verdicts), result.verdicts)[:24]
+        chosen = load_key_people(result.folder)
+        grid = QGridLayout()
+        self.buttons: list[tuple[QToolButton, str | None]] = []
+        import numpy as np
+
+        from ..embeddings import unpack
+
+        for i, pr in enumerate(self.people):
+            ident = self._identity(pr)
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            b.setIconSize(QSize(110, 110))
+            n = len(pr.photos)
+            b.setText(f"{pr.name}\n{n:,} photo{'s' if n != 1 else ''}")
+            if ident and chosen:
+                b.setChecked(float((np.stack([unpack(c) for c in chosen]) @ unpack(ident)).max()) >= 0.6)
+            elif not chosen:
+                b.setChecked(pr.key)
+            pm = self._face(pr)
+            if pm is not None:
+                b.setIcon(QIcon(pm))
+            grid.addWidget(b, i // 6, i % 6)
+            self.buttons.append((b, ident))
+        lay.addLayout(grid)
+        if not self.people:
+            lay.addWidget(_label("No one appears in enough photos yet to tell who the main people are. "
+                                 "PickPerfect will judge without them.", "muted", wrap=True))
+        lay.addStretch()
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Use these people")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._save)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+    def _identity(self, pr) -> str | None:
+        if not pr.face:
+            return None
+        path, box = pr.face
+        for f in self.result.measurements.get(path, {}).get("faces") or []:
+            if tuple(f["box"]) == tuple(box) and f.get("identity"):
+                return f["identity"]
+        return None
+
+    def _face(self, pr) -> QPixmap | None:
+        if not pr.face:
+            return None
+        path, box = pr.face
+        f = thumb_path(self.result.folder, path)
+        img = QImage(str(f))
+        if img.isNull():
+            return None
+        x, y, w, h = box
+        W, H = img.width(), img.height()
+        cx, cy, side = (x + w / 2) * W, (y + h / 2) * H, max(w * W, h * H) * 1.6
+        r = QRect(int(cx - side / 2), int(cy - side / 2), int(side), int(side)).intersected(QRect(0, 0, W, H))
+        return QPixmap.fromImage(img.copy(r)).scaled(110, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    def _save(self):
+        from ..scan import save_key_people
+
+        ids = [ident for b, ident in self.buttons if b.isChecked() and ident]
+        save_key_people(self.result.folder, ids)
+        self.accept()
+
+
 class AccuracyDialog(QDialog):
     """How well PickPerfect matches this photographer: Teach me guesses, reasons and this shoot."""
 
@@ -2878,6 +2996,11 @@ class MainWindow(QMainWindow):
         self.results.load(res)
         self.stack.setCurrentWidget(self.results)
         _keep_awake(False)
+        if self.results.kind == "wedding" and res.complete and not getattr(self, "_overnight", False):
+            from ..scan import load_key_people
+
+            if not load_key_people(res.folder) and len(res.verdicts) >= 30:
+                QTimer.singleShot(400, self.results._key_people)     # tap the bride, groom and family once
         if getattr(self, "_overnight", False) and res.complete:
             QTimer.singleShot(60_000, _sleep_pc)     # a minute for the results to be saved and seen
 
@@ -2898,6 +3021,15 @@ class MainWindow(QMainWindow):
         if self.thread and self.thread.isRunning():
             self.thread.quit()
             self.thread.wait(5000)
+        # background jobs on the results page (strictness preview, AI check, stills, training pack)
+        for name in ("_sp_thread", "_ai_thread", "_vs_thread", "_tp_thread"):
+            t = getattr(self.results, name, None)
+            try:
+                if t is not None and t.isRunning():
+                    t.quit()
+                    t.wait()
+            except RuntimeError:
+                pass
         super().closeEvent(e)
 
 
@@ -2968,8 +3100,73 @@ def selftest(folder: Path, out: Path) -> int:
         summary["report"] = "ok" if write_shoot_report(res).stat().st_size > 1000 else "empty"
     except Exception as ex:
         summary["report"] = f"{type(ex).__name__}: {ex}"
+    import shutil
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="pp-selftest-"))
+    try:   # Brightness fix / Straighten: Lightroom settings written and taken off again, picture untouched
+        from .. import fixes, xmp
+
+        src = next(p for p in folder.iterdir() if p.suffix.lower() == ".jpg")
+        j = tmp / src.name
+        shutil.copy2(src, j)
+        tail = j.read_bytes()[-500:]
+        fixes.apply(tmp, str(j), exposure=1.2, straighten=-2.0)
+        d = xmp.read_develop(j)
+        fixes.undo(tmp, str(j))
+        summary["fixes"] = ("ok" if d["Exposure2012"] == "+1.20" and d["CropAngle"] == "-2.00"
+                            and xmp.read_develop(j)["Exposure2012"] is None and j.read_bytes()[-500:] == tail
+                            else f"bad: {d}")
+    except Exception as ex:
+        summary["fixes"] = f"{type(ex).__name__}: {ex}"
+    try:   # the server key is protected by Windows and reads back
+        from .. import second_ai as sa
+
+        blob = sa._protect(b"selftest-key")
+        summary["key_store"] = "ok" if sa._unprotect(blob) == b"selftest-key" and blob.startswith(
+            "dpapi:" if sys.platform == "win32" else "plain:") else f"bad: {blob[:10]}"
+    except Exception as ex:
+        summary["key_store"] = f"{type(ex).__name__}: {ex}"
+    try:   # video stills need OpenCV's video reader inside the frozen app
+        import cv2
+        import numpy as np
+
+        from ..videostills import stills_from_video
+
+        v = tmp / "clip.avi"
+        w = cv2.VideoWriter(str(v), cv2.VideoWriter_fourcc(*"MJPG"), 10, (160, 120))
+        for i in range(40):
+            w.write(np.full((120, 160, 3), (i * 6) % 255, np.uint8))
+        w.release()
+        summary["video_stills"] = "ok" if stills_from_video(v, tmp / "stills") else "no stills"
+    except Exception as ex:
+        summary["video_stills"] = f"{type(ex).__name__}: {ex}"
+    try:   # training pack: small copies + decisions
+        from ..trainpack import make_pack
+
+        root = make_pack(res, {}, tmp)
+        summary["training_pack"] = "ok" if (root / "labels.csv").stat().st_size > 50 and any(
+            (root / "photos").iterdir()) else "empty"
+    except Exception as ex:
+        summary["training_pack"] = f"{type(ex).__name__}: {ex}"
+    try:   # every window and dialog can be built inside the frozen app
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        theme.apply(app)
+        win = MainWindow()
+        win.results.load(res, preview=False)
+        for dlg in (ProfileDialog(win), SecondAIDialog(win), SortTeachDialog(win), KeyPeopleDialog(res, win),
+                    AccuracyDialog(res, 0, win), TeachDialog(win)):
+            dlg.deleteLater()
+        win.scan_page.strip.restart(folder)
+        for p, v in list(res.verdicts.items())[:3]:
+            win.scan_page.add_photo(p, v.verdict, v.stage or "", "")
+        summary["windows"] = "ok"
+    except Exception as ex:
+        summary["windows"] = f"{type(ex).__name__}: {ex}"
+    shutil.rmtree(tmp, ignore_errors=True)
     out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
     ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
+          and all(summary[k] == "ok" for k in ("fixes", "key_store", "video_stills", "training_pack", "windows"))
           and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
           and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok"
           and summary["heic"] == "ok" and summary["report"] == "ok")
