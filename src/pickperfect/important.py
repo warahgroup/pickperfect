@@ -44,6 +44,39 @@ RITUALS: dict[str, tuple[str, list[str]]] = {
     "emotion": ("Emotional moment", [
         "a person crying with emotion at a wedding", "an emotional hug between the bride and her parents"]),
 }
+_COMMON = {k: RITUALS[k] for k in ("rings", "stage", "emotion")}
+WEDDING_STYLES: dict[str, dict[str, tuple[str, list[str]]]] = {
+    "Tamil Hindu": RITUALS,
+    "Other Hindu": {
+        "varmala": ("Varmala (garland exchange)", [
+            "a bride and groom exchanging flower garlands on a stage", "the varmala ceremony at a north indian wedding"]),
+        "pheras": ("Pheras around the sacred fire", [
+            "the bride and groom walking around the sacred fire", "a couple taking seven rounds around a fire"]),
+        "sindoor": ("Sindoor", ["a groom applying red sindoor powder to the bride's hair parting"]),
+        "kanyadaan": RITUALS["kanyadaan"],
+        "haldi": ("Haldi", ["people applying yellow turmeric paste to the bride or groom"]),
+        "mehendi": ("Mehendi", ["close-up of henna designs on a bride's hands"]),
+        **_COMMON},
+    "Muslim": {
+        "nikah": ("Nikah", ["a bride or groom signing the nikah marriage contract", "a qazi reading the nikah"]),
+        "mehendi": ("Mehendi", ["close-up of henna designs on a bride's hands"]),
+        "rukhsati": ("Rukhsati (farewell)", ["an emotional farewell of the bride with her family"]),
+        "mirror": ("Aarsi mushaf", ["a bride and groom looking at each other in a mirror"]),
+        **_COMMON},
+    "Christian": {
+        "aisle": ("Walking down the aisle", ["a bride walking down the church aisle with her father"]),
+        "vows": ("Vows", ["a bride and groom holding hands saying vows at the church altar"]),
+        "kiss": ("First kiss", ["a bride and groom kissing at the altar"]),
+        "thali": ("Thali / minnu tying", ["a groom tying a small pendant necklace on the bride in a church"]),
+        "cake": ("Cake cutting", ["a bride and groom cutting a wedding cake together"]),
+        **_COMMON},
+    "Sikh": {
+        "laavan": ("Laavan", ["a bride and groom walking around the guru granth sahib in a gurdwara"]),
+        "anand": ("Anand Karaj", ["a sikh couple sitting in front of the guru granth sahib"]),
+        "varmala": ("Varmala (garland exchange)", ["a bride and groom exchanging flower garlands"]),
+        "chooda": ("Chooda / kaleere", ["a bride wearing red bangles with golden kaleere hanging"]),
+        **_COMMON},
+}
 BASELINE = ["a photo at an indian wedding", "guests at a wedding", "a wedding venue with people"]
 
 RITUAL_Z = 2.2              # stands out this far from the rest of the shoot
@@ -63,19 +96,23 @@ class Star:
 _PROTOS: dict[str, np.ndarray] = {}
 
 
-def _protos() -> tuple[list[str], np.ndarray, np.ndarray] | None:
+def _protos(style: str = "Tamil Hindu") -> tuple[list[str], np.ndarray, np.ndarray] | None:
+    rituals = WEDDING_STYLES.get(style, RITUALS)
     try:
-        if "rituals" not in _PROTOS:
+        if style not in _PROTOS:
             from .embeddings import siglip_text_embed
 
             rows = []
-            for k in RITUALS:
-                t = siglip_text_embed(RITUALS[k][1]).mean(axis=0)
+            for k in rituals:
+                t = siglip_text_embed(rituals[k][1]).mean(axis=0)
                 rows.append(t / (np.linalg.norm(t) + 1e-8))
+            _PROTOS[style] = np.stack(rows)
+        if "baseline" not in _PROTOS:
+            from .embeddings import siglip_text_embed
+
             b = siglip_text_embed(BASELINE).mean(axis=0)
-            _PROTOS["rituals"] = np.stack(rows)
             _PROTOS["baseline"] = b / (np.linalg.norm(b) + 1e-8)
-        return list(RITUALS), _PROTOS["rituals"], _PROTOS["baseline"]
+        return list(rituals), _PROTOS[style], _PROTOS["baseline"]
     except Exception:
         return None   # text model missing: rituals are skipped, peaks and couple still work
 
@@ -88,8 +125,9 @@ def _time(m: dict) -> float | None:
         return None
 
 
-def find_rituals(measurements: dict[str, dict]) -> dict[str, Star]:
-    p = _protos()
+def find_rituals(measurements: dict[str, dict], style: str = "Tamil Hindu") -> dict[str, Star]:
+    rituals = WEDDING_STYLES.get(style, RITUALS)
+    p = _protos(style)
     paths = [k for k, m in measurements.items() if m.get("siglip")]
     if p is None or len(paths) < 30:
         return {}
@@ -102,7 +140,7 @@ def find_rituals(measurements: dict[str, dict]) -> dict[str, Star]:
     for i, path in enumerate(paths):
         j = int(np.argmax(z[i]))
         if z[i, j] >= RITUAL_Z and s[i, j] >= top[j] and s[i, j] > 0:
-            out[path] = Star(RITUALS[keys[j]][0], f"ritual:{keys[j]}")
+            out[path] = Star(rituals[keys[j]][0], f"ritual:{keys[j]}")
     return out
 
 
@@ -165,10 +203,11 @@ def find_couple(measurements: dict[str, dict], scores: dict[str, float]) -> tupl
 
 
 def find_important(measurements: dict[str, dict], scores: dict[str, float], kind: str = "wedding",
+                   style: str = "Tamil Hindu",
                    times: dict[str, float] | None = None) -> dict[str, Star]:
     stars: dict[str, Star] = {}
     if kind in ("wedding", "event"):
-        stars.update(find_rituals(measurements) if kind == "wedding" else {})
+        stars.update(find_rituals(measurements, style) if kind == "wedding" else {})
         try:
             couple, _ = find_couple(measurements, scores) if kind == "wedding" else ({}, None)
         except Exception:

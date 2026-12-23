@@ -74,7 +74,8 @@ class ScanWorker(QObject):
 
     def run(self) -> None:
         try:
-            self._preset = get_preset(self.shoot, self.strictness)
+            style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+            self._preset = get_preset(self.shoot, self.strictness, style)
             self._seen: dict[str, dict] = {}
             self._ctx = None
             self.stage.emit("Stages 1-3: reading every photo for light, focus and eyes")
@@ -466,6 +467,7 @@ class SecondAIDialog(QDialog):
         self.resize(560, 420)
         st = sa.load_settings()
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
         lay.addWidget(_label("Second AI for doubtful photos", "h2"))
         lay.addWidget(_label("Off by default. When on, only photos the app is unsure about are sent, as small JPG "
                              "copies. Use a server you trust, for example Qwen on a GPU rented by the hour in India.",
@@ -1190,6 +1192,133 @@ class HistoryDialog(QDialog):
         lay.addWidget(close, alignment=Qt.AlignRight)
 
 
+def _profiles_active():
+    try:
+        from ..profiles import active
+
+        return active()
+    except Exception:
+        return None
+
+
+class ProfileDialog(QDialog):
+    """Photographer profiles, taste packs and the setup checklist (for setting up each customer)."""
+
+    def __init__(self, parent=None):
+        from .. import profiles
+
+        super().__init__(parent)
+        self.pr = profiles
+        self.setWindowTitle(f"{APP_NAME} · Photographer profiles")
+        self.resize(640, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("Photographer profiles", "h2"))
+        lay.addWidget(_label("Each photographer gets their own taste (Teach me), reasons, server and history. "
+                             "Switch here before culling their shoot.", "muted", wrap=True))
+        row = QHBoxLayout()
+        self.pick = QComboBox()
+        self.pick.activated.connect(self._switch)
+        row.addWidget(self.pick, 1)
+        new = QPushButton("New profile…")
+        new.clicked.connect(self._new)
+        row.addWidget(new)
+        lay.addLayout(row)
+        packs = QHBoxLayout()
+        exp = QPushButton("Save taste pack…")
+        exp.setToolTip("One small file with this photographer's learning, to copy to another laptop.\n"
+                       "Server keys are never included.")
+        exp.clicked.connect(self._export)
+        imp = QPushButton("Load taste pack…")
+        imp.clicked.connect(self._import)
+        packs.addWidget(exp)
+        packs.addWidget(imp)
+        packs.addStretch()
+        lay.addLayout(packs)
+        lay.addWidget(_label("Setup checklist", "h3"))
+        self.check = _label("", None, wrap=True)
+        self.check.setTextFormat(Qt.RichText)
+        lay.addWidget(self.check)
+        lay.addStretch()
+        close = QPushButton("Done")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, alignment=Qt.AlignRight)
+        self._refresh()
+
+    def _refresh(self):
+        self.pick.clear()
+        act = self.pr.active()
+        for p in self.pr.all_profiles():
+            self.pick.addItem(f"{p.name}  ·  {p.camera_brand}" + (f"  ·  {p.studio}" if p.studio else ""), p.slug)
+        if act:
+            self.pick.setCurrentIndex(max(0, self.pick.findData(act.slug)))
+        lines = []
+        for step, done, how in self.pr.setup_checklist():
+            mark = f'<span style="color:{theme.KEEP}">✓</span>' if done else f'<span style="color:{theme.MUTED}">○</span>'
+            lines.append(f"{mark}  {step}" + ("" if done else f'<br><span style="color:{theme.MUTED}">'
+                                                              f'&nbsp;&nbsp;&nbsp;&nbsp;{how}</span>'))
+        self.check.setText("<br>".join(lines))
+
+    def _switch(self, i: int):
+        self.pr.set_active(self.pick.itemData(i))
+        self._refresh()
+
+    def _new(self):
+        from PySide6.QtWidgets import QFormLayout
+
+        from ..important import WEDDING_STYLES
+
+        d = QDialog(self)
+        d.setWindowTitle("New photographer profile")
+        f = QFormLayout(d)
+        name, studio = QLineEdit(), QLineEdit()
+        brand, wstyle = QComboBox(), QComboBox()
+        brand.addItems(self.pr.CAMERA_BRANDS)
+        wstyle.addItems(list(WEDDING_STYLES))
+        f.addRow("Photographer name", name)
+        f.addRow("Studio (optional)", studio)
+        f.addRow("Camera brand", brand)
+        f.addRow("Usual wedding style", wstyle)
+        ok = QPushButton("Create")
+        ok.setObjectName("primary")
+        ok.clicked.connect(d.accept)
+        f.addRow("", ok)
+        if d.exec() != QDialog.Accepted:
+            return
+        try:
+            self.pr.create(name.text(), brand.currentText(), studio.text(), wstyle.currentText())
+        except ValueError as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self._refresh()
+
+    def _export(self):
+        p = self.pr.active()
+        if not p:
+            QMessageBox.information(self, APP_NAME, "Make a profile first.")
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Save taste pack", str(Path.home() / f"{p.slug}.ppk"),
+                                             "Taste pack (*.ppk)")
+        if out:
+            try:
+                path = self.pr.export_pack(p, Path(out))
+                QMessageBox.information(self, APP_NAME, f"Saved {path.name}. Copy it to the other laptop and use "
+                                        "Load taste pack there.")
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"Could not save the taste pack:\n{e}")
+        self._refresh()
+
+    def _import(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Load taste pack", str(Path.home()), "Taste pack (*.ppk)")
+        if f:
+            try:
+                p = self.pr.import_pack(Path(f))
+                QMessageBox.information(self, APP_NAME, f"Loaded {p.name}'s taste. It is now the active profile.\n"
+                                        "Type the second AI key again in Second AI settings if they use one.")
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"Could not load the taste pack:\n{e}")
+        self._refresh()
+
+
 class HomePage(QWidget):
     start = Signal(Path, str, str, bool)
 
@@ -1212,6 +1341,12 @@ class HomePage(QWidget):
         hist.setToolTip("Everything PickPerfect did: every shoot, date, Keep / Review / Reject counts and every move.")
         hist.clicked.connect(lambda: HistoryDialog(None, self).exec())
         head.addWidget(hist)
+        self.profile_btn = QPushButton()
+        self.profile_btn.setToolTip("Photographer profiles: each photographer's own taste, reasons and server.\n"
+                                    "Save or load a taste pack, and the setup checklist.")
+        self.profile_btn.clicked.connect(self._profiles)
+        self._show_profile()
+        head.addWidget(self.profile_btn)
         head.addWidget(teach)
         tag = _label("Finds blurry, shaky, closed-eye and duplicate photos, and picks the best of every burst. "
                      "Fully offline: your photos never leave this PC.", "muted", wrap=True)
@@ -1240,6 +1375,25 @@ class HomePage(QWidget):
         row1.addStretch()
         row1.addWidget(self.shoot)
         grid.addLayout(row1)
+
+        from ..important import WEDDING_STYLES
+
+        self.style_row = QWidget()
+        rs = QHBoxLayout(self.style_row)
+        rs.setContentsMargins(0, 0, 0, 0)
+        rs.addWidget(_label("Wedding style"))
+        rs.addStretch()
+        self.wstyle = QComboBox()
+        self.wstyle.setToolTip("Which rituals are the ⭐ very important moments (never rejected, best 2-3 kept).")
+        for k in WEDDING_STYLES:
+            self.wstyle.addItem(k, k)
+        prof = _profiles_active()
+        last_w = settings.value("wedding_style", prof.wedding_style if prof else "Tamil Hindu")
+        self.wstyle.setCurrentIndex(max(0, self.wstyle.findData(last_w)))
+        rs.addWidget(self.wstyle)
+        grid.addWidget(self.style_row)
+        self.shoot.currentIndexChanged.connect(lambda _i: self.style_row.setVisible(self.shoot.currentData() == "wedding"))
+        self.style_row.setVisible(self.shoot.currentData() == "wedding")
 
         row2 = QHBoxLayout()
         row2.addWidget(_label("How strict"))
@@ -1312,6 +1466,17 @@ class HomePage(QWidget):
             QMessageBox.warning(self, APP_NAME, f"Some files could not be moved back:\n{e}")
         self.set_folder(self.folder)
 
+    def _show_profile(self):
+        p = _profiles_active()
+        self.profile_btn.setText(f"👤 {p.name}" if p else "👤 Set up a profile")
+
+    def _profiles(self):
+        ProfileDialog(self).exec()
+        self._show_profile()
+        p = _profiles_active()
+        if p:
+            self.wstyle.setCurrentIndex(max(0, self.wstyle.findData(p.wedding_style)))
+
     def _go(self):
         if not self.folder:
             return
@@ -1331,6 +1496,7 @@ class HomePage(QWidget):
         self.settings.setValue("shoot", shoot)
         self.settings.setValue("strictness", strict)
         self.settings.setValue("recursive", "true" if self.recursive.isChecked() else "false")
+        self.settings.setValue("wedding_style", self.wstyle.currentData())
         self.start.emit(self.folder, shoot, strict, self.recursive.isChecked())
 
 
@@ -1904,7 +2070,8 @@ class ResultsPage(QWidget):
 
         def work(_prog):
             sm, rm = StyleModel.load(), ReasonModel.load()
-            return {k: decide_all(res.measurements, get_preset(kind, k), sm, rm)
+            style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+            return {k: decide_all(res.measurements, get_preset(kind, k, style), sm, rm)
                     for k in self.STRICT_NAMES if k != self.strictness}
 
         self._sp_thread = QThread()

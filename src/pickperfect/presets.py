@@ -30,6 +30,8 @@ class Preset:
     judge_whole_frame: bool
     # check faces at all (focus on faces, closed eyes)
     judge_faces: bool = True
+    # which rituals are the ⭐ very important moments
+    wedding_style: str = "Tamil Hindu"
 
 
 PRESETS: dict[str, Preset] = {
@@ -47,7 +49,7 @@ PRESETS: dict[str, Preset] = {
 STRICTNESS = {"gentle": 0.8, "normal": 1.0, "strict": 1.2}
 
 
-def get_preset(shoot: str = "general", strictness: str = "normal") -> Preset:
+def get_preset(shoot: str = "general", strictness: str = "normal", wedding_style: str = "Tamil Hindu") -> Preset:
     if shoot not in PRESETS:
         raise ValueError(f"unknown shoot type {shoot!r}; choose from {', '.join(PRESETS)}")
     if strictness not in STRICTNESS:
@@ -61,4 +63,5 @@ def get_preset(shoot: str = "general", strictness: str = "normal") -> Preset:
         rel_reject_below=min(p.rel_reject_below * f, 0.9),
         rel_review_below=min(p.rel_review_below * f, 0.95),
         highlight_review=p.highlight_review / f,
+        wedding_style=wedding_style,
     )

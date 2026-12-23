@@ -731,7 +731,8 @@ def _apply_stars(out: dict[str, Verdict], measurements: dict[str, dict], preset:
     from .important import KEEP_PER_MOMENT, find_important
 
     try:
-        stars = find_important(measurements, {p: v.score for p, v in out.items()}, preset.key, times)
+        stars = find_important(measurements, {p: v.score for p, v in out.items()}, preset.key,
+                               getattr(preset, "wedding_style", "Tamil Hindu"), times)
     except Exception:
         return    # a missing model must never stop a cull
     by_group: dict = {}
