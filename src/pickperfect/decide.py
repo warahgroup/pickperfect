@@ -779,6 +779,39 @@ def _why_best(best: str, members: list[str], measurements: dict[str, dict]) -> s
     return (": " + ", ".join(why)) if why else ""
 
 
+def why_not(best: str, other: str, measurements: dict[str, dict]) -> list[str]:
+    """ "Why not this one?": how a frame compares with the chosen best, measured, in words."""
+    mb, mo = measurements.get(best, {}), measurements.get(other, {})
+    out = []
+    cb, co = _closed(mb), _closed(mo)
+    if co > cb:
+        out.append(f"{co} closed or half-closed eye{'s' if co > 1 else ''} (best frame: {cb or 'none'})")
+    nb, sb, rb = people_summary(mb)
+    no, so, ro = people_summary(mo)
+    if ro and rb and so < sb:
+        out.append(f"fewer smiles: {so} of {ro} (best frame: {sb} of {rb})")
+
+    def eyes(m):
+        vals = [f.get("eye_sharpness") for _, f in _main_faces(m) if f.get("eye_sharpness")]
+        return min(vals) if vals else None
+    eb, eo = eyes(mb), eyes(mo)
+    if eb and eo and eo < 0.85 * eb:
+        out.append(f"eyes softer: {eo / eb:.0%} of the best frame's sharpness")
+    db, do = mb.get("detail", 0.0), mo.get("detail", 0.0)
+    if db and do and do < 0.95 * db:
+        out.append(f"less fine detail (softer file or slight blur): {do / db:.0%} of the best frame")
+    sb_, so_ = mb.get("sharpness", 0.0), mo.get("sharpness", 0.0)
+    if sb_ and so_ and so_ < 0.85 * sb_ and not out:
+        out.append(f"less sharp: {so_ / sb_:.0%} of the best frame")
+    lb = [f.get("luma") for _, f in _main_faces(mb) if f.get("luma")]
+    lo = [f.get("luma") for _, f in _main_faces(mo) if f.get("luma")]
+    if lb and lo:
+        d = _ev(median(lo)) - _ev(median(lb))
+        if abs(d) >= 0.5:
+            out.append(f"faces {abs(d):.1f} stops {'darker' if d > 0 else 'brighter'} than the best frame")
+    return out or ["very close to the best frame: either is fine, the best scored a little higher overall"]
+
+
 PICK_CLOSE = 0.15          # 2nd / 3rd picks must score within 15% of the best frame
 
 

@@ -435,6 +435,105 @@ class GalleryWorker(QObject):
             self.failed.emit(str(e))
 
 
+class _FnWorker(QObject):
+    """Runs one function on a worker thread; the function gets a progress(done, total) callback."""
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.finished.emit(self.fn(lambda d, t: self.progress.emit(d, t)))
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class SecondAIDialog(QDialog):
+    """Second AI server: address, key (stored encrypted), model, price and spending limit."""
+
+    def __init__(self, parent=None):
+        from PySide6.QtWidgets import QDoubleSpinBox, QFormLayout, QSpinBox
+
+        from .. import second_ai as sa
+
+        super().__init__(parent)
+        self.sa = sa
+        self.setWindowTitle(f"{APP_NAME} · Second AI")
+        self.resize(560, 420)
+        st = sa.load_settings()
+        lay = QVBoxLayout(self)
+        lay.addWidget(_label("Second AI for doubtful photos", "h2"))
+        lay.addWidget(_label("Off by default. When on, only photos the app is unsure about are sent, as small JPG "
+                             "copies. Use a server you trust, for example Qwen on a GPU rented by the hour in India.",
+                             "muted", wrap=True))
+        form = QFormLayout()
+        self.enabled = QCheckBox("Use the second AI")
+        self.enabled.setChecked(st.enabled)
+        self.url = QLineEdit(st.url)
+        self.url.setPlaceholderText("https://your-server:8000/v1")
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("saved (hidden)" if st.key_blob else "API key, if the server needs one")
+        self.model = QLineEdit(st.model)
+        self.price = QDoubleSpinBox()
+        self.price.setRange(0, 100000)
+        self.price.setPrefix("₹ ")
+        self.price.setValue(st.price_per_hour)
+        self.speed = QSpinBox()
+        self.speed.setRange(1, 100000)
+        self.speed.setValue(st.photos_per_hour)
+        self.limit = QDoubleSpinBox()
+        self.limit.setRange(0, 1000000)
+        self.limit.setPrefix("₹ ")
+        self.limit.setValue(st.limit)
+        form.addRow("", self.enabled)
+        form.addRow("Server address", self.url)
+        form.addRow("Key", self.key)
+        form.addRow("Model", self.model)
+        form.addRow("Server price per hour", self.price)
+        form.addRow("Photos per hour", self.speed)
+        form.addRow("Spending limit per shoot", self.limit)
+        lay.addLayout(form)
+        self.status = _label("", "muted", wrap=True)
+        lay.addWidget(self.status)
+        btns = QHBoxLayout()
+        test = QPushButton("Test connection")
+        test.clicked.connect(self._test)
+        save = QPushButton("Save")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(test)
+        btns.addStretch()
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        lay.addLayout(btns)
+
+    def _settings(self):
+        st = self.sa.load_settings()
+        st.enabled, st.url, st.model = self.enabled.isChecked(), self.url.text().strip(), self.model.text().strip()
+        st.price_per_hour, st.photos_per_hour, st.limit = self.price.value(), self.speed.value(), self.limit.value()
+        return st
+
+    def _save(self):
+        self.sa.save_settings(self._settings(), self.key.text() if self.key.text() else None)
+        self.accept()
+
+    def _test(self):
+        st = self._settings()
+        if self.key.text():
+            st.key_blob = self.sa._protect(self.key.text().encode())
+        self.status.setText("Testing…")
+        QApplication.processEvents()
+        err = self.sa.test_connection(st)
+        self.status.setText("✓ The server answered." if not err else f"✗ {err}")
+
+
 class TeachWorker(QObject):
     """Step 1 (analyse the examples and find the puzzling rejects) or step 3 (train)."""
 
@@ -582,7 +681,14 @@ class CloserDialog(QDialog):
             col.addWidget(_label(it.name + ("   ★ best" if it.best else ""), "h3"))
             verdict = _label("", None)
             col.addWidget(verdict)
-            why = _label("<br>".join(it.reasons[:3]) or it.checked, "muted", wrap=True)
+            text = "<br>".join(it.reasons[:3]) or it.checked
+            if len(self.items) > 1 and it is not self.items[0]:
+                from ..decide import why_not
+
+                lines = why_not(self.items[0].path, it.path, measurements)
+                text += (f'<br><b style="color:{theme.TEXT}">Why not this one?</b><br>' +
+                         "<br>".join(f"• {l}" for l in lines))
+            why = _label(text, "muted", wrap=True)
             why.setTextFormat(Qt.RichText)
             col.addWidget(why)
             faces = QHBoxLayout()
@@ -1531,6 +1637,8 @@ class ResultsPage(QWidget):
         self.ratings: dict[str, bool] = {}
         self.target: dict[str, str] = {}   # from "Keep best N"; not learned from
         self.kind = "wedding"              # type of shoot, for naming moments
+        self.strictness = "normal"
+        self._levels: dict[str, dict] = {}  # strictness -> verdicts, worked out in the background
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 14, 20, 14)
@@ -1562,6 +1670,8 @@ class ResultsPage(QWidget):
         menu.addAction("Shoot report (opens in your browser)", self._report)
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
         menu.addSeparator()
+        menu.addAction("Second AI settings…", lambda: SecondAIDialog(self).exec())
+        menu.addSeparator()
         menu.addAction("Straighten all tilted photos", lambda: self._fix_all("straighten"))
         menu.addAction("Brightness fix on all dark photos", lambda: self._fix_all("exposure"))
         menu.addAction("Take all fixes off", self._unfix_all)
@@ -1592,6 +1702,16 @@ class ResultsPage(QWidget):
                                    "so no moment is lost.")
         self.rescue_btn.clicked.connect(self._rescue)
         tabs_row.addWidget(self.rescue_btn)
+        self.strict_box = QComboBox()
+        self.strict_box.setToolTip("How strict the cull is. Each choice shows how many photos it keeps;\n"
+                                   "your own changes are kept when you switch.")
+        self.strict_box.activated.connect(self._pick_strictness)
+        tabs_row.addWidget(self.strict_box)
+        self.ai_btn = QPushButton("AI check")
+        self.ai_btn.setToolTip("Send only the doubtful photos (small JPG copies) to your second AI server.\n"
+                               "The cost is shown first, and it stops at your spending limit.")
+        self.ai_btn.clicked.connect(self._ai_check)
+        tabs_row.addWidget(self.ai_btn)
         lay.addLayout(tabs_row)
 
         body = QHBoxLayout()
@@ -1624,7 +1744,7 @@ class ResultsPage(QWidget):
             self.addAction(a)
         self.model: ResultsModel | None = None
 
-    def load(self, res: ScanResult):
+    def load(self, res: ScanResult, preview: bool = True):
         from .. import feedback, fixes as _fixes
 
         self.result = res
@@ -1669,6 +1789,8 @@ class ResultsPage(QWidget):
         if items:
             self.view.setCurrentIndex(self.model.index(0))
         self.view.setFocus()
+        if preview:
+            self._strict_preview()
 
     def _update_counts(self):
         items = self.model.all
@@ -1689,6 +1811,11 @@ class ResultsPage(QWidget):
                 why = (f"{need:,} of {len(items):,} need an AI check"
                        + ("   ·   " + why if why else ""))
             self.why.setText(why)
+            from ..second_ai import needs_check
+
+            need_ai = len(needs_check(self.result.verdicts))
+            self.ai_btn.setText(f"AI check {need_ai:,}" if need_ai else "AI check")
+            self.ai_btn.setEnabled(need_ai > 0)
             n = len(rescue_candidates(self.result.verdicts, eff))
             self.rescue_btn.setText(f"Rescue {n:,}" if n else "Rescue")
             self.rescue_btn.setEnabled(n > 0)
@@ -1762,6 +1889,117 @@ class ResultsPage(QWidget):
             self.fixes = {}
             QMessageBox.information(self, APP_NAME, f"Took the fixes off {n:,} photos.")
             self._show(self.view.currentIndex())
+
+    STRICT_NAMES = {"gentle": "Gentle", "normal": "Normal", "strict": "Strict"}
+
+    def _strict_preview(self):
+        """Work out, in the background, how many photos each strictness keeps."""
+        from ..decide import decide_all
+        from ..reasons import ReasonModel
+        from ..style import StyleModel
+
+        res, kind = self.result, self.kind
+        self._levels = {self.strictness: res.verdicts}
+        self._fill_strict_box()
+
+        def work(_prog):
+            sm, rm = StyleModel.load(), ReasonModel.load()
+            return {k: decide_all(res.measurements, get_preset(kind, k), sm, rm)
+                    for k in self.STRICT_NAMES if k != self.strictness}
+
+        self._sp_thread = QThread()
+        self._sp_worker = _FnWorker(work)
+        self._sp_worker.moveToThread(self._sp_thread)
+        self._sp_thread.started.connect(self._sp_worker.run)
+
+        def done(levels):
+            if self.result is res:
+                self._levels.update(levels)
+                self._fill_strict_box()
+
+        self._sp_worker.finished.connect(done, Qt.QueuedConnection)
+        self._sp_worker.finished.connect(self._sp_thread.quit)
+        self._sp_worker.failed.connect(self._sp_thread.quit)
+        self._sp_thread.start()
+
+    def _fill_strict_box(self):
+        self.strict_box.blockSignals(True)
+        self.strict_box.clear()
+        for k, name in self.STRICT_NAMES.items():
+            v = self._levels.get(k)
+            if v is None:
+                text = f"{name} · working out…"
+            else:
+                keeps = sum(1 for p, x in v.items() if self.overrides.get(p, x.verdict) == KEEP)
+                text = f"{name} · keeps {keeps:,}"
+            self.strict_box.addItem(text, k)
+        self.strict_box.setCurrentIndex(list(self.STRICT_NAMES).index(self.strictness))
+        self.strict_box.blockSignals(False)
+
+    def _pick_strictness(self, i: int):
+        k = self.strict_box.itemData(i)
+        if k == self.strictness or k not in self._levels or not self.result:
+            self._fill_strict_box()
+            return
+        self.strictness = k
+        self.result.verdicts = self._levels[k]
+        levels = self._levels
+        self.load(self.result, preview=False)
+        self._levels = levels
+        self._fill_strict_box()
+
+    def _ai_check(self):
+        from .. import second_ai as sa
+
+        if not self.result:
+            return
+        todo = sa.needs_check(self.result.verdicts)
+        st = sa.load_settings()
+        if not st.ready:
+            QMessageBox.information(self, APP_NAME, f"{len(todo):,} of {len(self.result.verdicts):,} photos need an AI "
+                                    "check. They wait in Review for now.\n\nTo let a second AI look at them, add your "
+                                    "server in More › Second AI settings.")
+            return
+        n = min(len(todo), st.max_photos())
+        msg = (f"Send {n:,} doubtful photos to the second AI?\n\nOnly small JPG copies are sent (the whole photo at "
+               f"{sa.SEND_LONG_SIDE} px and a sheet of the faces).\nEstimated cost: ₹{st.cost(n):,.0f}  "
+               f"(your limit is ₹{st.limit:,.0f})")
+        if n < len(todo):
+            msg += f"\n\nThe limit covers {n:,} of {len(todo):,}; the least sure go first, the rest stay in Review."
+        if QMessageBox.question(self, APP_NAME, msg) != QMessageBox.Yes:
+            return
+        dlg = QProgressDialog("Asking the second AI…", "Stop", 0, n, self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._ai_thread = QThread()
+        self._ai_worker = _FnWorker(lambda prog: sa.run(self.result, st, progress=prog, cancel=lambda: stop["v"]))
+        self._ai_worker.moveToThread(self._ai_thread)
+        self._ai_thread.started.connect(self._ai_worker.run)
+        self._ai_worker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
+
+        def done(out):
+            dlg.close()
+            checked, spent, problems = out
+            for it in self.model.all:
+                v = self.result.verdicts.get(it.path)
+                if v is None or it.path in self.overrides:
+                    continue
+                it.verdict, it.reasons, it.doubts = v.verdict, v.reasons, list(v.doubts)
+                it.confidence, it.stage = v.confidence, v.stage or ""
+            self.model.set_filter(self.model.filter)
+            self._update_counts()
+            text = f"The second AI checked {checked:,} photos (about ₹{spent:,.0f})."
+            if problems:
+                text += "\n\nSome could not be checked:\n" + "\n".join(problems[:5])
+            QMessageBox.information(self, APP_NAME, text)
+
+        self._ai_worker.finished.connect(done, Qt.QueuedConnection)
+        self._ai_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._ai_worker.finished.connect(self._ai_thread.quit)
+        self._ai_worker.failed.connect(self._ai_thread.quit)
+        self._ai_thread.start()
 
     def _rate_reason(self, good: bool):
         """Thumbs up / down on a reason: saved, and used to teach the app which reasons are wrong."""
@@ -2085,6 +2323,7 @@ class MainWindow(QMainWindow):
 
     def _done(self, res: ScanResult):
         self.results.kind = self.worker.shoot if self.worker else "wedding"
+        self.results.strictness = self.worker.strictness if self.worker else "normal"
         try:
             from ..history import log_event, photo_dates
 
