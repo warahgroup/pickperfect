@@ -14,7 +14,7 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRu
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QGridLayout, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QMenu, QStackedWidget, QStyle, QToolButton, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
@@ -39,6 +39,8 @@ def resource(name: str) -> Path:
 
 class ScanWorker(QObject):
     progress = Signal(int, int)
+    photo = Signal(str, str, str, str)    # path, first-look verdict, stage, reason (for the live strip)
+    stage = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -50,11 +52,35 @@ class ScanWorker(QObject):
     def stop(self) -> None:
         self._stop = True
 
+    def _on_photo(self, path: str, m: dict | None) -> None:
+        """First look at each photo as it is read: light, focus and eyes against the photos read so far."""
+        from ..decide import make_ctx, quick_verdict
+
+        if m is None:
+            self.photo.emit(path, "error", "", "Can't read this file")
+            return
+        self._seen[path] = m
+        n = len(self._seen)
+        if self._ctx is None or n in (5, 10, 20) or n % 40 == 0:
+            try:
+                self._ctx = make_ctx(self._seen, self._preset, people=False)
+            except Exception:
+                return
+        try:
+            v = quick_verdict(m, self._preset, self._ctx, path)
+        except Exception:
+            return
+        self.photo.emit(path, v.verdict, v.stage or "", v.reasons[0] if v.reasons else "")
+
     def run(self) -> None:
         try:
-            res = scan(self.folder, get_preset(self.shoot, self.strictness), recursive=self.recursive,
+            self._preset = get_preset(self.shoot, self.strictness)
+            self._seen: dict[str, dict] = {}
+            self._ctx = None
+            self.stage.emit("Stages 1-3: reading every photo for light, focus and eyes")
+            res = scan(self.folder, self._preset, recursive=self.recursive,
                        progress=lambda d, t, _n: self.progress.emit(d, t), cancel=lambda: self._stop,
-                       thumbnails=True)
+                       thumbnails=True, on_photo=self._on_photo, on_stage=self.stage.emit)
             write_report(res)
             self.finished.emit(res)
         except Exception:
@@ -66,7 +92,7 @@ class ScanWorker(QObject):
 
 class Item:
     __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked",
-                 "people", "star", "settings")
+                 "people", "star", "settings", "rank", "confidence", "doubts", "fix", "stage", "gpos")
 
     def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
                  checked="", people="", star=None, settings=""):
@@ -77,6 +103,12 @@ class Item:
         self.people = people      # e.g. "12 people · 9 smiling"
         self.star = star          # ⭐ very important moment, e.g. "Thali (mangalsutra) tying"
         self.settings = settings  # "1/250 s · f/2.8 · ISO 800 · 85 mm"
+        self.rank = 0             # place in its similar group, 1 = best
+        self.confidence = 1.0     # how sure the app is (1 = sure)
+        self.doubts: list[str] = []
+        self.fix: dict = {}       # {"exposure": +1.8} or {"straighten": -2.1}
+        self.stage = ""           # the stage that flagged it
+        self.gpos = ""            # "first" / "middle" / "last" / "only" inside a similar group, in view order
 
 
 def people_text(m: dict) -> str:
@@ -156,7 +188,19 @@ class ResultsModel(QAbstractListModel):
 
     def _apply(self) -> None:
         self.rows = self.all if self.filter == "all" else [i for i in self.all if i.verdict == self.filter]
+        if self.filter == REVIEW:
+            # least sure first: the photos that most need the photographer's eye
+            self.rows = sorted(self.rows, key=lambda i: (i.confidence, i.name.lower()))
         self._row_of = {it.path: r for r, it in enumerate(self.rows)}
+        # which tiles share a green box: neighbours from the same similar group
+        for r, it in enumerate(self.rows):
+            if it.group is None or it.group_size < 2:
+                it.gpos = ""
+                continue
+            prev_same = r > 0 and self.rows[r - 1].group == it.group
+            next_same = r + 1 < len(self.rows) and self.rows[r + 1].group == it.group
+            it.gpos = {(False, False): "only", (False, True): "first", (True, True): "middle",
+                       (True, False): "last"}[(prev_same, next_same)]
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -215,9 +259,32 @@ class TileDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        if it.gpos:
+            # one green box around each group of similar frames
+            g = QColor(theme.GROUP)
+            band = option.rect.adjusted(0 if it.gpos in ("middle", "last") else 2, 1,
+                                        0 if it.gpos in ("first", "middle") else -2, -1)
+            tint = QColor(g)
+            tint.setAlpha(34)
+            p.fillRect(band, tint)
+            p.setPen(g)
+            p.drawLine(band.topLeft(), band.topRight())
+            p.drawLine(band.bottomLeft(), band.bottomRight())
+            if it.gpos in ("first", "only"):
+                p.drawLine(band.topLeft(), band.bottomLeft())
+            if it.gpos in ("last", "only"):
+                p.drawLine(band.topRight(), band.bottomRight())
         path = QPainterPath()
         path.addRoundedRect(r, 10, 10)
         p.fillPath(path, QColor(theme.CARD))
+        if it.gpos and it.best and it.verdict == KEEP:
+            pen = p.pen()
+            pick = QColor(theme.PICK)
+            from PySide6.QtGui import QPen
+
+            p.setPen(QPen(pick, 3))
+            p.drawPath(path)
+            p.setPen(pen)
         if selected:
             p.setPen(QColor(theme.ACCENT))
             p.drawPath(path)
@@ -233,6 +300,17 @@ class TileDelegate(QStyledItemDelegate):
             if it.verdict == "error":
                 p.setPen(QColor(theme.MUTED))
                 p.drawText(img_r, Qt.AlignCenter, "Can't read this file")
+        if it.doubts and it.verdict in (REVIEW, KEEP, REJECT):
+            # how sure the app is, on doubtful photos only
+            cb = QRect(img_r.right() - 50, img_r.y() + 6, 44, 20)
+            cp = QPainterPath()
+            cp.addRoundedRect(cb, 10, 10)
+            p.fillPath(cp, QColor(0, 0, 0, 160))
+            p.setPen(QColor("#FFFFFF"))
+            cf = QFont(p.font())
+            cf.setPointSizeF(8)
+            p.setFont(cf)
+            p.drawText(cb, Qt.AlignCenter, f"{it.confidence:.0%}")
         if it.star:
             badge = QRect(img_r.x() + 6, img_r.y() + 6, 26, 26)
             bp = QPainterPath()
@@ -265,8 +343,11 @@ class TileDelegate(QStyledItemDelegate):
         p.drawText(name_r, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(it.name, Qt.ElideMiddle, name_r.width()))
         if it.group_size > 1:
             sub_r = QRect(r.x() + 10, pill.bottom() + 2, r.width() - 20, 20)
-            if it.best:
-                p.setPen(QColor(theme.STAR or theme.ACCENT_HOVER))
+            if it.best and it.rank > 1:
+                p.setPen(QColor(theme.PICK))
+                p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Pick {it.rank} of {it.group_size} similar")
+            elif it.best:
+                p.setPen(QColor(theme.PICK))
                 p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Best of {it.group_size} similar")
             else:
                 p.setPen(QColor(theme.MUTED))
@@ -1146,16 +1227,80 @@ class HomePage(QWidget):
         self.start.emit(self.folder, shoot, strict, self.recursive.isChecked())
 
 
+class LiveStrip(QListWidget):
+    """The folder going past while it is read: each photo with its first-look Keep / Review /
+    Reject. Final answers come after similar frames and moments are compared."""
+    MAX = 400
+    TW, TH = 132, 96
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListView.IconMode)
+        self.setFlow(QListView.LeftToRight)
+        self.setWrapping(False)
+        self.setMovement(QListView.Static)
+        self.setIconSize(QSize(self.TW, self.TH + 20))
+        self.setFixedHeight(self.TH + 52)
+        self.setSpacing(4)
+        self.setHorizontalScrollMode(QListView.ScrollPerPixel)
+        self.setSelectionMode(QListWidget.NoSelection)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.folder: Path | None = None
+        self.counts: dict[str, int] = {}
+
+    def restart(self, folder: Path) -> None:
+        self.clear()
+        self.folder = folder
+        self.counts = {}
+
+    def add(self, path: str, verdict: str, stage: str, reason: str) -> None:
+        self.counts[verdict] = self.counts.get(verdict, 0) + 1
+        canvas = QPixmap(self.TW, self.TH + 20)
+        canvas.fill(QColor(theme.PANEL))
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.Antialiasing)
+        img = QImage(str(thumb_path(self.folder, path))) if self.folder else QImage()
+        if not img.isNull():
+            sc = img.scaled(self.TW, self.TH, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            p.drawImage((self.TW - sc.width()) // 2, (self.TH - sc.height()) // 2, sc)
+        col = QColor(theme.VERDICT_COLOR.get(verdict, theme.ERROR))
+        p.fillRect(0, self.TH, self.TW, 20, col)
+        p.setPen(QColor("#0B0C10"))
+        f = QFont(p.font())
+        f.setBold(True)
+        f.setPointSizeF(8)
+        p.setFont(f)
+        label = theme.VERDICT_LABEL.get(verdict, verdict)
+        if stage and verdict != KEEP:
+            label += f" · {stage}"
+        p.drawText(QRect(4, self.TH, self.TW - 8, 20), Qt.AlignCenter,
+                   p.fontMetrics().elidedText(label, Qt.ElideRight, self.TW - 8))
+        p.end()
+        it = QListWidgetItem(QIcon(canvas), "")
+        it.setToolTip(f"{Path(path).name}\n{label}" + (f"\n{reason}" if reason else ""))
+        it.setSizeHint(QSize(self.TW + 6, self.TH + 26))
+        self.addItem(it)
+        while self.count() > self.MAX:
+            self.takeItem(0)
+        self.scrollToBottom()
+
+
 class ScanPage(QWidget):
     cancel = Signal()
 
     def __init__(self):
         super().__init__()
         self.setObjectName("page")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(80, 80, 80, 80)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        body = QWidget()
+        outer.addWidget(body, 1)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(80, 60, 80, 20)
         lay.addStretch()
         self.title = _label("Analysing photos…", "h2")
+        self.stage_lbl = _label("", None)
+        self.stage_lbl.setStyleSheet(f"color: {theme.ACCENT}; font-weight: 600;")
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
         self.info = _label("", "muted")
@@ -1164,6 +1309,7 @@ class ScanPage(QWidget):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.clicked.connect(self._stop)
         lay.addWidget(self.title)
+        lay.addWidget(self.stage_lbl)
         lay.addSpacing(10)
         lay.addWidget(self.bar)
         lay.addWidget(self.info)
@@ -1171,10 +1317,32 @@ class ScanPage(QWidget):
         lay.addWidget(self.hint)
         lay.addWidget(self.stop_btn, alignment=Qt.AlignLeft)
         lay.addStretch()
+        strip_box = QFrame()
+        strip_box.setObjectName("card")
+        sb = QVBoxLayout(strip_box)
+        sb.setContentsMargins(14, 8, 14, 8)
+        self.strip_info = _label("Live: each photo's first look appears here as it is read. The final answer comes "
+                                 "after similar frames and moments are compared.", "muted", wrap=True)
+        sb.addWidget(self.strip_info)
+        self.strip = LiveStrip()
+        sb.addWidget(self.strip)
+        outer.addWidget(strip_box)
         self._t0 = time.monotonic()
         self._first: int | None = None
 
+    def add_photo(self, path: str, verdict: str, stage: str, reason: str) -> None:
+        self.strip.add(path, verdict, stage, reason)
+        c = self.strip.counts
+        self.strip_info.setText("Live first look:  " + "   ·   ".join(
+            f"{theme.VERDICT_LABEL.get(k, k)} {c.get(k, 0):,}" for k in (KEEP, REVIEW, REJECT) if c.get(k)) +
+            "   (final answer after similar frames and moments are compared)")
+
+    def set_stage(self, text: str) -> None:
+        self.stage_lbl.setText(text)
+
     def begin(self, folder: Path):
+        self.strip.restart(folder)
+        self.stage_lbl.setText("")
         self.title.setText(f"Analysing {folder.name}…")
         self.bar.setRange(0, 0)
         self.info.setText("Getting ready…")
@@ -1274,6 +1442,12 @@ class DetailPanel(QFrame):
             self.reasons.setText(f'<span style="color:{theme.MUTED}">{it.checked or "No problems found."}</span>')
         if it.people and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.TEXT}">👥 {it.people}</span>')
+        if it.doubts and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">How sure: '
+                                 f'{it.confidence:.0%}  ·  needs a second look</span>')
+        if it.stage and it.verdict != KEEP and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Found at stage: '
+                                 f'{it.stage}</span>')
         if it.taste is not None and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Matches your style: '
                                  f'{it.taste:.0%}</span>')
@@ -1395,9 +1569,22 @@ class ResultsPage(QWidget):
                               settings=_settings(res.measurements.get(path, {}))))
             if v.notes:
                 items[-1].checked = " ".join(v.notes)
+            it = items[-1]
+            it.rank = getattr(v, "group_rank", 0) or 0
+            it.confidence = getattr(v, "confidence", 1.0)
+            it.doubts = list(getattr(v, "doubts", []) or [])
+            it.fix = dict(getattr(v, "fix", {}) or {})
+            it.stage = getattr(v, "stage", "") or ""
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
         items.sort(key=lambda i: i.name.lower())
+        # similar frames sit together (picks first) where the group's first photo is
+        first: dict[int, str] = {}
+        for i in items:
+            if i.group is not None and i.group_size > 1:
+                first.setdefault(i.group, i.name.lower())
+        items.sort(key=lambda i: (first.get(i.group, i.name.lower()) if i.group_size > 1 else i.name.lower(),
+                                  0 if i.group_size < 2 else (i.rank or 99), i.name.lower()))
         self.model.set_items(items)
         self.model._sink.loaded.connect(lambda k, _i: self._maybe_refresh_detail(k))
         self.view.setModel(self.model)
@@ -1422,7 +1609,12 @@ class ResultsPage(QWidget):
 
             eff = {i.path: i.verdict for i in items if not i.error}
             top = why_summary(self.result.verdicts, eff)[:5]
-            self.why.setText(("Rejected for: " + "  ·  ".join(f"{name} {n:,}" for name, n in top)) if top else "")
+            why = ("Rejected for: " + "  ·  ".join(f"{name} {n:,}" for name, n in top)) if top else ""
+            need = sum(1 for i in items if i.doubts and not i.error)
+            if need:
+                why = (f"{need:,} of {len(items):,} need an AI check"
+                       + ("   ·   " + why if why else ""))
+            self.why.setText(why)
             n = len(rescue_candidates(self.result.verdicts, eff))
             self.rescue_btn.setText(f"Rescue {n:,}" if n else "Rescue")
             self.rescue_btn.setEnabled(n > 0)
@@ -1724,6 +1916,8 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.scan_page.update, Qt.QueuedConnection)
+        self.worker.photo.connect(self.scan_page.add_photo, Qt.QueuedConnection)
+        self.worker.stage.connect(self.scan_page.set_stage, Qt.QueuedConnection)
         self.worker.finished.connect(self._done, Qt.QueuedConnection)
         self.worker.failed.connect(self._failed, Qt.QueuedConnection)
         self.worker.finished.connect(self.thread.quit)

@@ -198,7 +198,7 @@ def _near(value: float, limit: float, band: float = 0.12) -> bool:
     return limit > 0 and abs(value - limit) <= band * limit
 
 
-def make_ctx(measurements: dict[str, dict], preset: Preset) -> "Ctx":
+def make_ctx(measurements: dict[str, dict], preset: Preset, people: bool = True) -> "Ctx":
     c = Ctx()
     c.shoot_median = median(_sharp(m, preset) for m in measurements.values()) or 1e-6
     eyes = [f["eye_sharpness"] for m in measurements.values() for _, f in _main_faces(m)
@@ -215,7 +215,7 @@ def make_ctx(measurements: dict[str, dict], preset: Preset) -> "Ctx":
     c.noise_median = median(m.get("noise", 0.0) for m in measurements.values())
     lum = [f["luma"] for m in measurements.values() for _, f in _main_faces(m) if f.get("luma") is not None]
     c.face_luma_median = median(lum) if len(lum) >= 5 else None
-    if preset.judge_faces:
+    if preset.judge_faces and people:
         try:
             from .arrange import find_people
 
@@ -520,10 +520,27 @@ def _missed_flash(out: dict[str, "Verdict"], measurements: dict[str, dict], time
                 out[p].worsen(REVIEW, f"Flash did not fire: {stops:.1f} stops darker than the flash frames around it")
 
 
-def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, reason_model=None) -> dict[str, Verdict]:
+def quick_verdict(m: dict, preset: Preset, ctx: "Ctx", path: str = "") -> "Verdict":
+    """A first look at one photo while the shoot is still being read (for the live strip):
+    stages 1-3 against the photos read so far. The final answer comes after all photos
+    are read, when similar frames and the moments are compared."""
+    v = Verdict(KEEP)
+    gentle = _gentle(m, ctx.noise_median)
+    _staged(v, "Exposure", lambda: _exposure_verdict(v, m, preset, ctx, path))
+    _staged(v, "Focus", lambda: (_focus_verdict(v, m, preset, ctx.shoot_median, gentle, ctx),
+                                 _frame_verdict(v, m, ctx.noise_median)))
+    if preset.judge_faces:
+        _staged(v, "Eyes and faces", lambda: _faces_verdict(v, m, preset, ctx.face_median, gentle, ctx))
+    return v
+
+
+def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, reason_model=None,
+               on_stage=None) -> dict[str, Verdict]:
     """measurements: path -> TechnicalResult.as_dict(). Judged as one shoot."""
     if not measurements:
         return {}
+    say = on_stage or (lambda _s: None)
+    say("Stages 1-3: light, focus and blinks")
     ctx = make_ctx(measurements, preset)
     shoot_median, face_median, subj_median, noise_median = ctx.shoot_median, ctx.face_median, ctx.subj_median, \
         ctx.noise_median
@@ -554,8 +571,11 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
         out[path] = v
     view, times = _clock_fixed(measurements)
     _staged_all(out, "Exposure", lambda: _missed_flash(out, measurements, times))
+    say("Stage 3: expressions and strangers")
     _staged_all(out, "Moment", lambda: _moment_stage(out, measurements, preset, ctx))
+    say("Stage 4: grouping similar frames and picking the best")
     _apply_groups(out, view)
+    say("Stage 5-6: second look at doubtful photos and safety checks")
     _apply_stars(out, view, preset, times)
     _finish(out)
     return out
@@ -565,6 +585,8 @@ def _finish(out: dict[str, "Verdict"]) -> None:
     """Stage 6, safety: every doubtful photo gets a confidence number and a "Needs AI check"
     mark. Without a second AI, a doubtful Keep or Reject waits in Review instead of guessing."""
     for v in out.values():
+        if v.verdict == REJECT and v.strong_reject:
+            v.doubts = []      # a clear fault: a near miss on another check does not make it doubtful
         v.confidence = round(max(0.05, 1.0 - 0.25 * len(v.doubts)), 2)
         if v.doubts and v.verdict in (KEEP, REJECT) and not v.star:
             v.reasons.append("Needs AI check: " + "; ".join(v.doubts))

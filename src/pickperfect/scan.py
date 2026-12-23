@@ -220,6 +220,8 @@ def scan(
     cancel: Callable[[], bool] | None = None,
     thumbnails: bool = False,
     use_style: bool = True,
+    on_photo: Callable[[str, dict | None], None] | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> ScanResult:
     """Analyse every photo in a folder. Results are cached as they arrive, so a
     cancelled or crashed run continues where it stopped next time."""
@@ -256,6 +258,8 @@ def scan(
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
                     progress(done, len(files), key)
+                if on_photo:
+                    on_photo(key, measurements.get(key))
         else:
             ex = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
             futs = {ex.submit(measure_one, str(p), tp(p)): str(p) for p in todo}
@@ -295,6 +299,8 @@ def scan(
                         _store(key, data, err, measurements, errors, cache)
                         if progress:
                             progress(done, len(files), key)
+                        if on_photo:
+                            on_photo(key, measurements.get(key))
             finally:
                 _kill_pool(ex)   # never wait for a frozen helper, and Stop works at once
             if low_mem and not stopped:
@@ -327,6 +333,8 @@ def scan(
                             _store(key, data, err, measurements, errors, cache)
                             if progress:
                                 progress(done, len(files), key)
+                            if on_photo:
+                                on_photo(key, measurements.get(key))
                 finally:
                     _kill_pool(ex)
             for key in ([] if stopped else retry):
@@ -337,6 +345,8 @@ def scan(
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
                     progress(done, len(files), key)
+                if on_photo:
+                    on_photo(key, measurements.get(key))
     cache.close()
 
     style_model = reason_model = None
@@ -346,7 +356,7 @@ def scan(
 
         style_model = StyleModel.load()
         reason_model = ReasonModel.load()
-    verdicts = decide_all(measurements, preset, style_model, reason_model)
+    verdicts = decide_all(measurements, preset, style_model, reason_model, on_stage=on_stage)
     return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
 
 
