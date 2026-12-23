@@ -536,6 +536,218 @@ class SecondAIDialog(QDialog):
         self.status.setText("✓ The server answered." if not err else f"✗ {err}")
 
 
+class SortTeachDialog(QDialog):
+    """Teach me by sorting: Keep or Reject (with a quick reason) on a bulk unsorted folder.
+    The app learns live, guesses first after about 100 photos and shows how often it matches."""
+
+    def __init__(self, parent=None):
+        from ..reasons import QUICK_REASONS
+
+        super().__init__(parent)
+        self.setWindowTitle("Teach me by sorting")
+        self.setMinimumSize(1040, 780)
+        self.setStyleSheet(f"QDialog {{ background: {theme.BG}; }}")
+        self.session = None
+        self.paths: list[str] = []
+        self.i = 0
+        self.images: dict[str, QImage] = {}
+        self.sink = ThumbSink()
+        self.sink.loaded.connect(self._loaded, Qt.QueuedConnection)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 24, 18)
+        top = QHBoxLayout()
+        self.head = _label("Teach me by sorting", "h2")
+        top.addWidget(self.head)
+        top.addStretch()
+        self.score = _label("", None)
+        self.score.setStyleSheet(f"color: {theme.ACCENT}; font-weight: 600;")
+        top.addWidget(self.score)
+        lay.addLayout(top)
+        self.info = _label("Choose a folder of photos that are not sorted yet. Press Keep or Reject for each, like "
+                           "you normally cull. PickPerfect learns while you work; after about 100 photos it starts "
+                           "guessing first and shows how often it matches you.", "muted", wrap=True)
+        lay.addWidget(self.info)
+        self.photo = QLabel()
+        self.photo.setAlignment(Qt.AlignCenter)
+        self.photo.setMinimumHeight(420)
+        self.photo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.photo, 1)
+        self.guess_lbl = _label("", None)
+        self.guess_lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.guess_lbl)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.hide()
+        lay.addWidget(self.bar)
+        main = QHBoxLayout()
+        self.keep_btn = QPushButton("Keep  (P)")
+        self.keep_btn.setObjectName("keep")
+        self.keep_btn.clicked.connect(lambda: self._answer(True, None))
+        main.addWidget(self.keep_btn)
+        self.back_btn = QPushButton("← Back")
+        self.back_btn.clicked.connect(self._back)
+        main.addWidget(self.back_btn)
+        main.addStretch()
+        main.addWidget(_label("Reject because:", "muted"))
+        lay.addLayout(main)
+        grid = QGridLayout()
+        self.reason_btns = []
+        for n, key in enumerate(QUICK_REASONS):
+            b = QPushButton(f"{n + 1 if n < 9 else ''}  {QUICK_REASONS[key][0]}".strip())
+            b.setObjectName("reject")
+            b.clicked.connect(lambda _=False, k=key: self._answer(False, k))
+            if n < 9:
+                b.setShortcut(str(n + 1))
+            grid.addWidget(b, n // 4, n % 4)
+            self.reason_btns.append(b)
+        rej = QPushButton("Reject  (X)")
+        rej.setObjectName("reject")
+        rej.clicked.connect(lambda: self._answer(False, None))
+        grid.addWidget(rej, (len(QUICK_REASONS)) // 4, len(QUICK_REASONS) % 4)
+        self.reason_btns.append(rej)
+        lay.addLayout(grid)
+        bottom = QHBoxLayout()
+        choose = QPushButton("Choose folder…")
+        choose.clicked.connect(self._choose)
+        bottom.addWidget(choose)
+        bottom.addStretch()
+        self.done_btn = QPushButton("Finish and learn")
+        self.done_btn.setObjectName("primary")
+        self.done_btn.clicked.connect(self._finish)
+        bottom.addWidget(self.done_btn)
+        lay.addLayout(bottom)
+        self.keep_btn.setShortcut("P")
+        rej.setShortcut("X")
+        self._enable(False)
+
+    def _enable(self, on: bool):
+        for b in [self.keep_btn, self.back_btn] + self.reason_btns:
+            b.setEnabled(on)
+
+    def _choose(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder of unsorted photos")
+        if not d:
+            return
+        self.bar.show()
+        self.bar.setRange(0, 0)
+        self.info.setText("Reading the photos (the first time takes a while; it is saved for next time)…")
+        folder = Path(d)
+        self._thread = QThread()
+        self._worker = _FnWorker(lambda prog: scan(folder, get_preset("wedding"), progress=lambda a, b, _k: prog(a, b),
+                                                   use_style=False))
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(lambda a, b: (self.bar.setRange(0, max(b, 1)), self.bar.setValue(a)),
+                                      Qt.QueuedConnection)
+        self._worker.finished.connect(self._scanned, Qt.QueuedConnection)
+        self._worker.failed.connect(lambda e: self.info.setText(f"Could not read the folder: {e}"), Qt.QueuedConnection)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.start()
+
+    def _scanned(self, res):
+        from ..sortteach import SortSession
+        from ..style import TeachStore
+
+        self.bar.hide()
+        st = TeachStore()
+        known = {p for p, _l, _m in st.all()}
+        st.close()
+        times = {p: (m.get("capture_time") or "") for p, m in res.measurements.items()}
+        self.paths = sorted((p for p in res.measurements if p not in known), key=lambda p: (times[p], p))
+        if self.session:
+            self.session.close()
+        self.session = SortSession(res.measurements, res.verdicts)
+        self.session.retrain()
+        self.i = 0
+        if not self.paths:
+            self.info.setText("Every photo in this folder is already sorted. Choose another folder.")
+            return
+        self.info.setText(f"{len(self.paths):,} photos to sort. Keep (P), or a reason button (1-9) to reject.")
+        self._enable(True)
+        self._show()
+
+    def _show(self):
+        if self.i >= len(self.paths):
+            self.photo.setText("All done. Press \"Finish and learn\".")
+            self._enable(False)
+            self.back_btn.setEnabled(True)
+            return
+        p = self.paths[self.i]
+        self.head.setText(f"Photo {self.i + 1:,} of {len(self.paths):,}")
+        for q in self.paths[self.i:self.i + 3]:
+            if q not in self.images:
+                self.images[q] = QImage()
+                QThreadPool.globalInstance().start(DetailLoader(q, self.sink))
+        self._paint()
+        g = self.session.guess(p) if self.session else None
+        if g:
+            col = theme.KEEP if g[0] == KEEP else theme.REJECT
+            self.guess_lbl.setText(f'My guess: <b style="color:{col}">{"Keep" if g[0] == KEEP else "Reject"}</b> '
+                                   f'({g[1]:.0%} sure)')
+        else:
+            left = max(0, 100 - (self.session.answers if self.session else 0))
+            self.guess_lbl.setText(f"Learning… I start guessing after {left} more photos." if left else
+                                   "Learning… I need at least 30 kept and 30 rejected photos to start guessing.")
+        r = self.session.match_rate() if self.session else None
+        self.score.setText(f"Matches you {r:.0%} of the last {len(self.session.recent)}" if r is not None else
+                           (f"{self.session.answers:,} sorted" if self.session else ""))
+
+    def _paint(self):
+        if self.i >= len(self.paths):
+            return
+        img = self.images.get(self.paths[self.i])
+        if img is None or img.isNull():
+            self.photo.setText("Loading…")
+        else:
+            self.photo.setPixmap(QPixmap.fromImage(img).scaled(self.photo.size(), Qt.KeepAspectRatio,
+                                                               Qt.SmoothTransformation))
+
+    def _loaded(self, path: str, img: QImage):
+        self.images[path] = img
+        if len(self.images) > 12:
+            for k in list(self.images)[:4]:
+                if k not in self.paths[self.i:self.i + 3]:
+                    self.images.pop(k, None)
+        if self.i < len(self.paths) and path == self.paths[self.i]:
+            self._paint()
+
+    def _answer(self, keep: bool, reason: str | None):
+        if not self.session or self.i >= len(self.paths):
+            return
+        self.session.answer(self.paths[self.i], keep, reason)
+        self.i += 1
+        self._show()
+
+    def _back(self):
+        if self.i > 0:
+            self.i -= 1
+            self._show()
+
+    def _finish(self):
+        from .. import style
+
+        if self.session:
+            self.session.close()
+            self.session = None
+        try:
+            style.train_all()
+            QMessageBox.information(self, APP_NAME, "Learned your style. The next cull uses it.")
+        except Exception as e:
+            QMessageBox.information(self, APP_NAME, f"Saved your answers. To learn, it still needs more: {e}")
+        self.accept()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._paint()
+
+    def reject(self):
+        if self.session:
+            self.session.close()
+            self.session = None
+        super().reject()
+
+
 class TeachWorker(QObject):
     """Step 1 (analyse the examples and find the puzzling rejects) or step 3 (train)."""
 
@@ -970,6 +1182,10 @@ class TeachDialog(QDialog):
         self.ask_btn.setToolTip("Tell PickPerfect why you rejected the photos it could not explain")
         self.ask_btn.clicked.connect(self._ask)
         btns.addWidget(self.ask_btn)
+        sort_btn = QPushButton("Teach me by sorting…")
+        sort_btn.setToolTip("Sort an unsorted folder here (Keep / Reject with a reason); it learns while you work.")
+        sort_btn.clicked.connect(lambda: (SortTeachDialog(self).exec(), self._show_current()))
+        btns.addWidget(sort_btn)
         btns.addStretch()
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
