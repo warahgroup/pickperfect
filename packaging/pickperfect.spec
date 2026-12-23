@@ -27,6 +27,7 @@ for _dist in ("mediapipe", "onnxruntime-directml", "onnxruntime", "rawpy", "open
 datas += [
     (str(ROOT / "models"), "models"),
     (str(ROOT / "src" / "pickperfect" / "app" / "assets"), "assets"),
+    (str(ROOT / "src" / "pickperfect" / "clarity_weights.npz"), "pickperfect"),
     (str(ROOT / "THIRD_PARTY_NOTICES.md"), "."),
     (str(ROOT / "LICENSE"), "."),
 ]

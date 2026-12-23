@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import checks, embeddings, faces, subjects, xmp
+from . import checks, clarity, embeddings, faces, subjects, xmp
 from .decide import DUPLICATE, LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 15          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 17          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", DUPLICATE: "3_Duplicates", REJECT: "4_Reject"}
 OLD_FOLDER_NAMES = ("3_Reject",)      # earlier versions: still skipped and cleaned up
@@ -142,6 +142,12 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
     except faces_errors() as e:  # face step failing must not lose the photo
         res["faces"] = []
         res["faces_error"] = f"{type(e).__name__}: {e}"
+    try:
+        res["blur"] = clarity.measure(img.bgr, res["faces"])     # also writes "blur" into each main face
+        res["burnt"] = clarity.burnt_out(img.bgr, res["faces"])
+    except faces_errors() as e:
+        res["blur"] = None
+        res["faces_error"] = res.get("faces_error") or f"{type(e).__name__}: {e}"
     try:
         res["subject"] = subjects.main_subject(img.bgr, img.detail)
     except faces_errors() as e:
