@@ -124,5 +124,6 @@ def test_bright_backdrop_is_fine_when_faces_are_well_exposed():
         ms[k]["capture_time"] = f"2026-01-01T10:0{i}:00"
     v = decide_all(ms, get_preset("wedding"))
     assert v["/a.jpg"].verdict == KEEP
-    assert v["/b.jpg"].verdict == REVIEW and "Overexposed skin" in v["/b.jpg"].reasons[0]
-    assert v["/c.jpg"].verdict == REVIEW and "Underexposed" in v["/c.jpg"].reasons[0]
+    assert v["/b.jpg"].verdict == REJECT and "Overexposed skin" in v["/b.jpg"].reasons[0]
+    # 2.6 stops too dark: brightening that far leaves grain, so it is rejected (with the reason)
+    assert v["/c.jpg"].verdict == REJECT and "Underexposed" in v["/c.jpg"].reasons[0]

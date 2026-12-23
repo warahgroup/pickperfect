@@ -2,13 +2,13 @@
 
 DARK = dict(BG="#121212", PANEL="#1A1A1A", CARD="#222222", BORDER="#333333", TEXT="#F2F2F0", MUTED="#A3A39C",
             ACCENT="#FFC531", ACCENT_HOVER="#FFD45C", ON_ACCENT="#1A1500",
-            KEEP="#34C77B", REVIEW="#FF8A3D", REJECT="#EF5350", ERROR="#8A8F9C", STAR="#FFC531")
+            KEEP="#34C77B", REVIEW="#FF8A3D", DUPLICATE="#5B9BFF", GROUP="#34C77B", PICK="#FFC531", REJECT="#EF5350", ERROR="#8A8F9C", STAR="#FFC531")
 LIGHT = dict(BG="#F5F5F2", PANEL="#FFFFFF", CARD="#FFFFFF", BORDER="#DDDDD6", TEXT="#1C1C1A", MUTED="#6B6B64",
              ACCENT="#F5B400", ACCENT_HOVER="#FFC531", ON_ACCENT="#1A1500",
-             KEEP="#1E9E5A", REVIEW="#E8711F", REJECT="#D93A37", ERROR="#80858F", STAR="#D99A00")
+             KEEP="#1E9E5A", REVIEW="#E8711F", DUPLICATE="#2F6FD6", GROUP="#1E9E5A", PICK="#D99A00", REJECT="#D93A37", ERROR="#80858F", STAR="#D99A00")
 
 MODE = "dark"
-BG = PANEL = CARD = BORDER = TEXT = MUTED = ACCENT = ACCENT_HOVER = ON_ACCENT = KEEP = REVIEW = REJECT = ERROR = STAR = ""
+BG = PANEL = CARD = BORDER = TEXT = MUTED = ACCENT = ACCENT_HOVER = ON_ACCENT = KEEP = REVIEW = DUPLICATE = GROUP = PICK = REJECT = ERROR = STAR = ""
 
 
 def _set(palette: dict) -> None:
@@ -17,7 +17,7 @@ def _set(palette: dict) -> None:
 
 _set(DARK)
 
-VERDICT_LABEL = {"keep": "Keep", "review": "Review", "reject": "Reject", "error": "Unreadable"}
+VERDICT_LABEL = {"keep": "Keep", "review": "Review", "duplicate": "Duplicate", "reject": "Reject", "error": "Unreadable"}
 VERDICT_COLOR: dict[str, str] = {}
 
 
@@ -54,6 +54,7 @@ QPushButton[seg="true"]:checked {{ background: {ACCENT}; color: {ON_ACCENT}; bor
 QPushButton#keep:hover {{ border-color: {KEEP}; }}
 QPushButton#review:hover {{ border-color: {REVIEW}; }}
 QPushButton#reject:hover {{ border-color: {REJECT}; }}
+QPushButton#duplicate:hover {{ border-color: {DUPLICATE}; }}
 QComboBox {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; padding: 7px 10px; min-width: 220px; }}
 QComboBox QAbstractItemView {{ background: {CARD}; selection-background-color: {ACCENT}; selection-color: {ON_ACCENT}; border: 1px solid {BORDER}; }}
 QLineEdit, QSpinBox, QDoubleSpinBox {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 6px; padding: 5px 8px; }}
@@ -101,10 +102,10 @@ def apply(app, mode: str | None = None) -> str:
     MODE = mode
     _set(LIGHT if mode == "light" else DARK)
     VERDICT_COLOR.clear()
-    VERDICT_COLOR.update({"keep": KEEP, "review": REVIEW, "reject": REJECT, "error": ERROR})
+    VERDICT_COLOR.update({"keep": KEEP, "review": REVIEW, "duplicate": DUPLICATE, "reject": REJECT, "error": ERROR})
     app.setStyleSheet(stylesheet())
     return mode
 
 
 STYLE = stylesheet()
-VERDICT_COLOR.update({"keep": KEEP, "review": REVIEW, "reject": REJECT, "error": ERROR})
+VERDICT_COLOR.update({"keep": KEEP, "review": REVIEW, "duplicate": DUPLICATE, "reject": REJECT, "error": ERROR})

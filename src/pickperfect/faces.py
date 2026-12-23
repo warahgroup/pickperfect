@@ -50,6 +50,7 @@ class Face:
     blink_right: float | None = None
     smile: float | None = None
     face_sharpness: float = 0.0
+    face_px: float = 0.0                     # face width in pixels of the detail image (sharpness depends on it)
     eye_sharpness: float | None = None       # the sharper of the two eyes
     identity: str | None = None              # SFace code (packed), for grouping by person
     luma: float | None = None                # mean brightness of the face (0-255)
@@ -242,6 +243,7 @@ def analyze_faces(bgr: np.ndarray, detail: np.ndarray, accurate: bool = True) ->
         )
         dbox = box * scale
         f.face_sharpness = round(sharpness_in_region(detail, tuple(int(v) for v in dbox)), 4)
+        f.face_px = round(float(dbox[2]), 1)
         # exposure of the face itself (inner part, so hair and background do not count)
         x0, y0 = int(dbox[0] + dbox[2] * 0.2), int(dbox[1] + dbox[3] * 0.2)
         x1, y1 = int(dbox[0] + dbox[2] * 0.8), int(dbox[1] + dbox[3] * 0.8)

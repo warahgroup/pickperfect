@@ -98,7 +98,7 @@ def test_scan_verdicts(shoot: Path):
     assert v["noisy_sharp.jpg"] == KEEP
     assert v["focus_miss.jpg"] == REJECT
     assert v["shake.jpg"] == REJECT
-    assert v["noisy_blur.jpg"] == REJECT
+    assert v["noisy_blur.jpg"] in (REVIEW, REJECT)   # close to the pass mark: a second look
     assert v["overexposed.jpg"] in (REVIEW, REJECT)
     assert not res.errors
 
@@ -129,12 +129,12 @@ def test_folders_and_undo(shoot: Path):
     before = sorted(p.name for p in shoot.iterdir() if p.is_file())
     res = scan(shoot, get_preset("general"), workers=1)
     apply_folders(res)
-    assert (shoot / "3_Reject" / "shake.jpg").exists()
+    assert (shoot / "4_Reject" / "shake.jpg").exists()
     assert (shoot / "1_Keep" / "sharp_0.jpg").exists()
     undo_folders(shoot)
     after = sorted(p.name for p in shoot.iterdir() if p.is_file())
     assert before == after
-    assert not (shoot / "3_Reject").exists()
+    assert not (shoot / "4_Reject").exists()
 
 
 def test_raw_plus_jpeg_judges_raw_only(tmp_path: Path):

@@ -31,6 +31,15 @@ GOOD_PER_SIDE = 500
 
 
 def data_dir() -> Path:
+    """The active photographer's folder (see profiles.py), or the shared one before any profile exists."""
+    try:
+        from .profiles import active_dir
+
+        d = active_dir()
+        if d is not None:
+            return d
+    except Exception:
+        pass
     base = os.environ.get("PICKPERFECT_DATA")
     if base:
         d = Path(base)

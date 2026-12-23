@@ -11,18 +11,19 @@ import sqlite3
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
 from . import checks, embeddings, faces, subjects, xmp
-from .decide import LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
+from .decide import DUPLICATE, LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, decide_all
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 12          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 15          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
-FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", REJECT: "3_Reject"}
+FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", DUPLICATE: "3_Duplicates", REJECT: "4_Reject"}
+OLD_FOLDER_NAMES = ("3_Reject",)      # earlier versions: still skipped and cleaned up
 
 
 LINKS_DIR = "PickPerfect links"       # album / people folders of hard links (same files again)
@@ -30,7 +31,7 @@ SKIP_MARKERS = (".pickperfect-links", ".pickperfect-gallery")
 
 
 def find_images(folder: Path, recursive: bool = False) -> list[Path]:
-    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | {WORK_DIR, LINKS_DIR}
+    skip = {FOLDER_NAMES[k] for k in FOLDER_NAMES} | set(OLD_FOLDER_NAMES) | {WORK_DIR, LINKS_DIR}
     if recursive:
         found: list[Path] = []
         for root, dirs, names in os.walk(folder):
@@ -198,13 +199,14 @@ class ScanResult:
     errors: dict[str, str]
     seconds: float
     total: int = 0
+    warnings: list = field(default_factory=list)   # family coverage, stage line
 
     @property
     def complete(self) -> bool:
         return len(self.measurements) + len(self.errors) >= self.total
 
     def counts(self) -> dict[str, int]:
-        c = {KEEP: 0, REVIEW: 0, REJECT: 0}
+        c = {KEEP: 0, REVIEW: 0, DUPLICATE: 0, REJECT: 0}
         for v in self.verdicts.values():
             c[v.verdict] += 1
         return c
@@ -219,6 +221,8 @@ def scan(
     cancel: Callable[[], bool] | None = None,
     thumbnails: bool = False,
     use_style: bool = True,
+    on_photo: Callable[[str, dict | None], None] | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> ScanResult:
     """Analyse every photo in a folder. Results are cached as they arrive, so a
     cancelled or crashed run continues where it stopped next time."""
@@ -255,6 +259,8 @@ def scan(
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
                     progress(done, len(files), key)
+                if on_photo:
+                    on_photo(key, measurements.get(key))
         else:
             ex = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
             futs = {ex.submit(measure_one, str(p), tp(p)): str(p) for p in todo}
@@ -294,6 +300,8 @@ def scan(
                         _store(key, data, err, measurements, errors, cache)
                         if progress:
                             progress(done, len(files), key)
+                        if on_photo:
+                            on_photo(key, measurements.get(key))
             finally:
                 _kill_pool(ex)   # never wait for a frozen helper, and Stop works at once
             if low_mem and not stopped:
@@ -326,6 +334,8 @@ def scan(
                             _store(key, data, err, measurements, errors, cache)
                             if progress:
                                 progress(done, len(files), key)
+                            if on_photo:
+                                on_photo(key, measurements.get(key))
                 finally:
                     _kill_pool(ex)
             for key in ([] if stopped else retry):
@@ -336,6 +346,8 @@ def scan(
                 _store(key, data, err, measurements, errors, cache)
                 if progress:
                     progress(done, len(files), key)
+                if on_photo:
+                    on_photo(key, measurements.get(key))
     cache.close()
 
     style_model = reason_model = None
@@ -345,8 +357,38 @@ def scan(
 
         style_model = StyleModel.load()
         reason_model = ReasonModel.load()
-    verdicts = decide_all(measurements, preset, style_model, reason_model)
-    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
+    verdicts = decide_all(measurements, preset, style_model, reason_model, on_stage=on_stage,
+                          key_identities=load_key_people(folder))
+    warnings: list[str] = []
+    if preset.key == "wedding":
+        try:
+            from .extras import coverage_warnings
+
+            warnings = coverage_warnings(measurements, verdicts)
+        except Exception:
+            warnings = []
+    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files), warnings)
+
+
+KEY_PEOPLE = "key_people.json"
+
+
+def load_key_people(folder: Path) -> list[str]:
+    """Faces the photographer tapped as the main people (bride, groom, family)."""
+    try:
+        import json as _json
+
+        return list(_json.loads((Path(folder) / WORK_DIR / KEY_PEOPLE).read_text(encoding="utf-8")).get("faces", []))
+    except (OSError, ValueError):
+        return []
+
+
+def save_key_people(folder: Path, identities: list[str], names: list[str] | None = None) -> None:
+    import json as _json
+
+    d = Path(folder) / WORK_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / KEY_PEOPLE).write_text(_json.dumps({"faces": identities, "names": names or []}), encoding="utf-8")
 
 
 WORKER_GB = 2.0              # memory one helper needs with all the AI models loaded (measured ~1.8 GB)
@@ -702,7 +744,7 @@ def undo_folders(folder: Path | str) -> int:
                 shutil.move(dest, src)
                 back.append((dest, src))
                 n += 1
-    for name in FOLDER_NAMES.values():
+    for name in list(FOLDER_NAMES.values()) + list(OLD_FOLDER_NAMES):
         for d in folder.rglob(name):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()

@@ -30,6 +30,10 @@ class TechnicalResult:
 
     tilt_deg: float = 0.0     # how far strong straight lines are from level / upright
     tilt_strength: float = 0.0  # how much of the frame those lines cover (0 = no clear lines)
+    contrast: float = 0.5     # tonal range: 95th minus 5th brightness percentile (0..1); low = flat, dull
+    saturation: float = 0.3   # mean colour saturation (0..1); low = muted, grey
+    luma_p99: float = 255.0   # brightest 1%: low means nothing in the frame is properly lit
+    detail: float = 0.0       # raw fine-detail energy; only compared between near-identical frames of a burst
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -221,6 +225,8 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
     hi = float((bgr.min(axis=2) >= 248).mean())
     tilt = measure_tilt(gray)
     lo = float((gray <= 4).mean())
+    p5, p95, p99 = np.percentile(gray[::2, ::2], (5, 95, 99))
+    sat = float(cv2.cvtColor(bgr[::2, ::2], cv2.COLOR_BGR2HSV)[..., 1].mean()) / 255.0
 
     return TechnicalResult(
         sharpness=round(penalised, 4),
@@ -233,6 +239,10 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
         mean_luma=round(float(gray.mean()), 1),
         tilt_deg=tilt[0],
         tilt_strength=tilt[1],
+        contrast=round(float(p95 - p5) / 255.0, 4),
+        saturation=round(sat, 4),
+        luma_p99=round(float(p99), 1),
+        detail=round(float(np.sqrt(cv2.Laplacian(gray.astype(np.float32), cv2.CV_32F, ksize=3).var())), 3),
         noise=round(noise, 2),
         sharp_region=tuple(round(v, 3) for v in region),
     )

@@ -74,10 +74,13 @@ def find_groups(measurements: dict[str, dict]) -> list[list[str]]:
     return groups
 
 
-def frame_score(m: dict, tier: int, group_sharp_max: float, group_face_max: float) -> float:
+def frame_score(m: dict, tier: int, group_sharp_max: float, group_face_max: float,
+                group_detail_max: float = 0.0) -> float:
     """Higher is better. tier: 0 keep, 1 review, 2 reject (dominates the score)."""
     s = 3.0 - tier
-    s += 0.6 * (m["sharpness"] / group_sharp_max if group_sharp_max else 0)
+    s += 0.3 * (m["sharpness"] / group_sharp_max if group_sharp_max else 0)
+    # near-identical frames: plain detail energy shows a slightly softer or re-saved copy best
+    s += 0.6 * (m.get("detail", 0.0) / group_detail_max if group_detail_max else 0)
     faces = m.get("faces") or []
     if faces:
         main = [f for f in faces if f["relative_size"] >= 0.3]
@@ -102,7 +105,8 @@ def rank_group(members: list[str], measurements: dict[str, dict], tiers: dict[st
     face_vals = [(f.get("eye_sharpness") or f["face_sharpness"]) for p in members
                  for f in (measurements[p].get("faces") or []) if f["relative_size"] >= 0.3]
     face_max = max(face_vals) if face_vals else 0.0
-    scores = {p: frame_score(measurements[p], tiers[p], sharp_max, face_max) for p in members}
+    detail_max = max(measurements[p].get("detail", 0.0) for p in members)
+    scores = {p: frame_score(measurements[p], tiers[p], sharp_max, face_max, detail_max) for p in members}
     if taste:
         for p in members:
             if taste.get(p) is not None:

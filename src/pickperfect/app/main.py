@@ -14,11 +14,11 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRect, QRu
                             QThread, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QGridLayout, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QProgressDialog, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QMenu, QStackedWidget, QStyle, QToolButton, QStyledItemDelegate, QTabBar, QVBoxLayout, QWidget)
 
 from .. import __version__, overrides
-from ..decide import KEEP, REJECT, REVIEW
+from ..decide import DUPLICATE, KEEP, REJECT, REVIEW
 from ..presets import PRESETS, get_preset
 from ..scan import (ScanResult, apply_folders, apply_xmp, final_verdict, find_images, has_moves, scan, thumb_path,
                     undo_folders, write_report)
@@ -39,6 +39,8 @@ def resource(name: str) -> Path:
 
 class ScanWorker(QObject):
     progress = Signal(int, int)
+    photo = Signal(str, str, str, str)    # path, first-look verdict, stage, reason (for the live strip)
+    stage = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -50,11 +52,36 @@ class ScanWorker(QObject):
     def stop(self) -> None:
         self._stop = True
 
+    def _on_photo(self, path: str, m: dict | None) -> None:
+        """First look at each photo as it is read: light, focus and eyes against the photos read so far."""
+        from ..decide import make_ctx, quick_verdict
+
+        if m is None:
+            self.photo.emit(path, "error", "", "Can't read this file")
+            return
+        self._seen[path] = m
+        n = len(self._seen)
+        if self._ctx is None or n in (5, 10, 20) or n % 40 == 0:
+            try:
+                self._ctx = make_ctx(self._seen, self._preset, people=False)
+            except Exception:
+                return
+        try:
+            v = quick_verdict(m, self._preset, self._ctx, path)
+        except Exception:
+            return
+        self.photo.emit(path, v.verdict, v.stage or "", v.reasons[0] if v.reasons else "")
+
     def run(self) -> None:
         try:
-            res = scan(self.folder, get_preset(self.shoot, self.strictness), recursive=self.recursive,
+            style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+            self._preset = get_preset(self.shoot, self.strictness, style)
+            self._seen: dict[str, dict] = {}
+            self._ctx = None
+            self.stage.emit("Stages 1-3: reading every photo for light, focus and eyes")
+            res = scan(self.folder, self._preset, recursive=self.recursive,
                        progress=lambda d, t, _n: self.progress.emit(d, t), cancel=lambda: self._stop,
-                       thumbnails=True)
+                       thumbnails=True, on_photo=self._on_photo, on_stage=self.stage.emit)
             write_report(res)
             self.finished.emit(res)
         except Exception:
@@ -66,7 +93,7 @@ class ScanWorker(QObject):
 
 class Item:
     __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked",
-                 "people", "star", "settings")
+                 "people", "star", "settings", "rank", "confidence", "doubts", "fix", "stage", "gpos", "tags")
 
     def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
                  checked="", people="", star=None, settings=""):
@@ -77,6 +104,13 @@ class Item:
         self.people = people      # e.g. "12 people · 9 smiling"
         self.star = star          # ⭐ very important moment, e.g. "Thali (mangalsutra) tying"
         self.settings = settings  # "1/250 s · f/2.8 · ISO 800 · 85 mm"
+        self.rank = 0             # place in its similar group, 1 = best
+        self.confidence = 1.0     # how sure the app is (1 = sure)
+        self.doubts: list[str] = []
+        self.fix: dict = {}       # {"exposure": +1.8} or {"straighten": -2.1}
+        self.stage = ""           # the stage that flagged it
+        self.gpos = ""            # "first" / "middle" / "last" / "only" inside a similar group, in view order
+        self.tags: list[str] = []   # Detail shot, Candid, Posed, Kids, Elders
 
 
 def people_text(m: dict) -> str:
@@ -156,7 +190,19 @@ class ResultsModel(QAbstractListModel):
 
     def _apply(self) -> None:
         self.rows = self.all if self.filter == "all" else [i for i in self.all if i.verdict == self.filter]
+        if self.filter == REVIEW:
+            # least sure first: the photos that most need the photographer's eye
+            self.rows = sorted(self.rows, key=lambda i: (i.confidence, i.name.lower()))
         self._row_of = {it.path: r for r, it in enumerate(self.rows)}
+        # which tiles share a green box: neighbours from the same similar group
+        for r, it in enumerate(self.rows):
+            if it.group is None or it.group_size < 2:
+                it.gpos = ""
+                continue
+            prev_same = r > 0 and self.rows[r - 1].group == it.group
+            next_same = r + 1 < len(self.rows) and self.rows[r + 1].group == it.group
+            it.gpos = {(False, False): "only", (False, True): "first", (True, True): "middle",
+                       (True, False): "last"}[(prev_same, next_same)]
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -215,9 +261,32 @@ class TileDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        if it.gpos:
+            # one green box around each group of similar frames
+            g = QColor(theme.GROUP)
+            band = option.rect.adjusted(0 if it.gpos in ("middle", "last") else 2, 1,
+                                        0 if it.gpos in ("first", "middle") else -2, -1)
+            tint = QColor(g)
+            tint.setAlpha(34)
+            p.fillRect(band, tint)
+            p.setPen(g)
+            p.drawLine(band.topLeft(), band.topRight())
+            p.drawLine(band.bottomLeft(), band.bottomRight())
+            if it.gpos in ("first", "only"):
+                p.drawLine(band.topLeft(), band.bottomLeft())
+            if it.gpos in ("last", "only"):
+                p.drawLine(band.topRight(), band.bottomRight())
         path = QPainterPath()
         path.addRoundedRect(r, 10, 10)
         p.fillPath(path, QColor(theme.CARD))
+        if it.gpos and it.best and it.verdict == KEEP:
+            pen = p.pen()
+            pick = QColor(theme.PICK)
+            from PySide6.QtGui import QPen
+
+            p.setPen(QPen(pick, 3))
+            p.drawPath(path)
+            p.setPen(pen)
         if selected:
             p.setPen(QColor(theme.ACCENT))
             p.drawPath(path)
@@ -233,6 +302,17 @@ class TileDelegate(QStyledItemDelegate):
             if it.verdict == "error":
                 p.setPen(QColor(theme.MUTED))
                 p.drawText(img_r, Qt.AlignCenter, "Can't read this file")
+        if it.doubts and it.verdict in (REVIEW, KEEP, REJECT):
+            # how sure the app is, on doubtful photos only
+            cb = QRect(img_r.right() - 50, img_r.y() + 6, 44, 20)
+            cp = QPainterPath()
+            cp.addRoundedRect(cb, 10, 10)
+            p.fillPath(cp, QColor(0, 0, 0, 160))
+            p.setPen(QColor("#FFFFFF"))
+            cf = QFont(p.font())
+            cf.setPointSizeF(8)
+            p.setFont(cf)
+            p.drawText(cb, Qt.AlignCenter, f"{it.confidence:.0%}")
         if it.star:
             badge = QRect(img_r.x() + 6, img_r.y() + 6, 26, 26)
             bp = QPainterPath()
@@ -265,8 +345,11 @@ class TileDelegate(QStyledItemDelegate):
         p.drawText(name_r, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(it.name, Qt.ElideMiddle, name_r.width()))
         if it.group_size > 1:
             sub_r = QRect(r.x() + 10, pill.bottom() + 2, r.width() - 20, 20)
-            if it.best:
-                p.setPen(QColor(theme.STAR or theme.ACCENT_HOVER))
+            if it.best and it.rank > 1:
+                p.setPen(QColor(theme.PICK))
+                p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Pick {it.rank} of {it.group_size} similar")
+            elif it.best:
+                p.setPen(QColor(theme.PICK))
                 p.drawText(sub_r, Qt.AlignVCenter | Qt.AlignLeft, f"★ Best of {it.group_size} similar")
             else:
                 p.setPen(QColor(theme.MUTED))
@@ -338,9 +421,10 @@ class GalleryWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, photos: list[Path], out: Path, title: str, sections: list[str] | None = None):
+    def __init__(self, photos: list[Path], out: Path, title: str, sections: list[str] | None = None,
+                 fixes: dict | None = None):
         super().__init__()
-        self.photos, self.out, self.title, self.sections = photos, out, title, sections
+        self.photos, self.out, self.title, self.sections, self.fixes = photos, out, title, sections, fixes
 
     def run(self):
         from ..gallery import export_gallery
@@ -348,9 +432,321 @@ class GalleryWorker(QObject):
         try:
             self.finished.emit(export_gallery(self.photos, self.out, self.title,
                                               progress=lambda d, t: self.progress.emit(d, t),
-                                              sections=self.sections))
+                                              sections=self.sections, fixes=self.fixes))
         except Exception as e:
             self.failed.emit(str(e))
+
+
+class _FnWorker(QObject):
+    """Runs one function on a worker thread; the function gets a progress(done, total) callback."""
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.finished.emit(self.fn(lambda d, t: self.progress.emit(d, t)))
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class SecondAIDialog(QDialog):
+    """Second AI server: address, key (stored encrypted), model, price and spending limit."""
+
+    def __init__(self, parent=None):
+        from PySide6.QtWidgets import QDoubleSpinBox, QFormLayout, QSpinBox
+
+        from .. import second_ai as sa
+
+        super().__init__(parent)
+        self.sa = sa
+        self.setWindowTitle(f"{APP_NAME} · Second AI")
+        self.resize(560, 420)
+        st = sa.load_settings()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("Second AI for doubtful photos", "h2"))
+        lay.addWidget(_label("Off by default. When on, only photos the app is unsure about are sent, as small JPG "
+                             "copies. Use a server you trust, for example Qwen on a GPU rented by the hour in India.",
+                             "muted", wrap=True))
+        form = QFormLayout()
+        self.enabled = QCheckBox("Use the second AI")
+        self.enabled.setChecked(st.enabled)
+        self.url = QLineEdit(st.url)
+        self.url.setPlaceholderText("https://your-server:8000/v1")
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("saved (hidden)" if st.key_blob else "API key, if the server needs one")
+        self.model = QLineEdit(st.model)
+        self.price = QDoubleSpinBox()
+        self.price.setRange(0, 100000)
+        self.price.setPrefix("₹ ")
+        self.price.setValue(st.price_per_hour)
+        self.speed = QSpinBox()
+        self.speed.setRange(1, 100000)
+        self.speed.setValue(st.photos_per_hour)
+        self.limit = QDoubleSpinBox()
+        self.limit.setRange(0, 1000000)
+        self.limit.setPrefix("₹ ")
+        self.limit.setValue(st.limit)
+        form.addRow("", self.enabled)
+        form.addRow("Server address", self.url)
+        form.addRow("Key", self.key)
+        form.addRow("Model", self.model)
+        form.addRow("Server price per hour", self.price)
+        form.addRow("Photos per hour", self.speed)
+        form.addRow("Spending limit per shoot", self.limit)
+        lay.addLayout(form)
+        self.status = _label("", "muted", wrap=True)
+        lay.addWidget(self.status)
+        btns = QHBoxLayout()
+        test = QPushButton("Test connection")
+        test.clicked.connect(self._test)
+        save = QPushButton("Save")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(test)
+        btns.addStretch()
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        lay.addLayout(btns)
+
+    def _settings(self):
+        st = self.sa.load_settings()
+        st.enabled, st.url, st.model = self.enabled.isChecked(), self.url.text().strip(), self.model.text().strip()
+        st.price_per_hour, st.photos_per_hour, st.limit = self.price.value(), self.speed.value(), self.limit.value()
+        return st
+
+    def _save(self):
+        self.sa.save_settings(self._settings(), self.key.text() if self.key.text() else None)
+        self.accept()
+
+    def _test(self):
+        st = self._settings()
+        if self.key.text():
+            st.key_blob = self.sa._protect(self.key.text().encode())
+        self.status.setText("Testing…")
+        QApplication.processEvents()
+        err = self.sa.test_connection(st)
+        self.status.setText("✓ The server answered." if not err else f"✗ {err}")
+
+
+class SortTeachDialog(QDialog):
+    """Teach me by sorting: Keep or Reject (with a quick reason) on a bulk unsorted folder.
+    The app learns live, guesses first after about 100 photos and shows how often it matches."""
+
+    def __init__(self, parent=None):
+        from ..reasons import QUICK_REASONS
+
+        super().__init__(parent)
+        self.setWindowTitle("Teach me by sorting")
+        self.setMinimumSize(1040, 780)
+        self.setStyleSheet(f"QDialog {{ background: {theme.BG}; }}")
+        self.session = None
+        self.paths: list[str] = []
+        self.i = 0
+        self.images: dict[str, QImage] = {}
+        self.sink = ThumbSink()
+        self.sink.loaded.connect(self._loaded, Qt.QueuedConnection)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 24, 18)
+        top = QHBoxLayout()
+        self.head = _label("Teach me by sorting", "h2")
+        top.addWidget(self.head)
+        top.addStretch()
+        self.score = _label("", None)
+        self.score.setStyleSheet(f"color: {theme.ACCENT}; font-weight: 600;")
+        top.addWidget(self.score)
+        lay.addLayout(top)
+        self.info = _label("Choose a folder of photos that are not sorted yet. Press Keep or Reject for each, like "
+                           "you normally cull. PickPerfect learns while you work; after about 100 photos it starts "
+                           "guessing first and shows how often it matches you.", "muted", wrap=True)
+        lay.addWidget(self.info)
+        self.photo = QLabel()
+        self.photo.setAlignment(Qt.AlignCenter)
+        self.photo.setMinimumHeight(420)
+        self.photo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.photo, 1)
+        self.guess_lbl = _label("", None)
+        self.guess_lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.guess_lbl)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.hide()
+        lay.addWidget(self.bar)
+        main = QHBoxLayout()
+        self.keep_btn = QPushButton("Keep  (P)")
+        self.keep_btn.setObjectName("keep")
+        self.keep_btn.clicked.connect(lambda: self._answer(True, None))
+        main.addWidget(self.keep_btn)
+        self.back_btn = QPushButton("← Back")
+        self.back_btn.clicked.connect(self._back)
+        main.addWidget(self.back_btn)
+        main.addStretch()
+        main.addWidget(_label("Reject because:", "muted"))
+        lay.addLayout(main)
+        grid = QGridLayout()
+        self.reason_btns = []
+        for n, key in enumerate(QUICK_REASONS):
+            b = QPushButton(f"{n + 1 if n < 9 else ''}  {QUICK_REASONS[key][0]}".strip())
+            b.setObjectName("reject")
+            b.clicked.connect(lambda _=False, k=key: self._answer(False, k))
+            if n < 9:
+                b.setShortcut(str(n + 1))
+            grid.addWidget(b, n // 4, n % 4)
+            self.reason_btns.append(b)
+        rej = QPushButton("Reject  (X)")
+        rej.setObjectName("reject")
+        rej.clicked.connect(lambda: self._answer(False, None))
+        grid.addWidget(rej, (len(QUICK_REASONS)) // 4, len(QUICK_REASONS) % 4)
+        self.reason_btns.append(rej)
+        lay.addLayout(grid)
+        bottom = QHBoxLayout()
+        choose = QPushButton("Choose folder…")
+        choose.clicked.connect(self._choose)
+        bottom.addWidget(choose)
+        bottom.addStretch()
+        self.done_btn = QPushButton("Finish and learn")
+        self.done_btn.setObjectName("primary")
+        self.done_btn.clicked.connect(self._finish)
+        bottom.addWidget(self.done_btn)
+        lay.addLayout(bottom)
+        self.keep_btn.setShortcut("P")
+        rej.setShortcut("X")
+        self._enable(False)
+
+    def _enable(self, on: bool):
+        for b in [self.keep_btn, self.back_btn] + self.reason_btns:
+            b.setEnabled(on)
+
+    def _choose(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder of unsorted photos")
+        if not d:
+            return
+        self.bar.show()
+        self.bar.setRange(0, 0)
+        self.info.setText("Reading the photos (the first time takes a while; it is saved for next time)…")
+        folder = Path(d)
+        self._thread = QThread()
+        self._worker = _FnWorker(lambda prog: scan(folder, get_preset("wedding"), progress=lambda a, b, _k: prog(a, b),
+                                                   use_style=False))
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(lambda a, b: (self.bar.setRange(0, max(b, 1)), self.bar.setValue(a)),
+                                      Qt.QueuedConnection)
+        self._worker.finished.connect(self._scanned, Qt.QueuedConnection)
+        self._worker.failed.connect(lambda e: self.info.setText(f"Could not read the folder: {e}"), Qt.QueuedConnection)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.start()
+
+    def _scanned(self, res):
+        from ..sortteach import SortSession
+        from ..style import TeachStore
+
+        self.bar.hide()
+        st = TeachStore()
+        known = {p for p, _l, _m in st.all()}
+        st.close()
+        times = {p: (m.get("capture_time") or "") for p, m in res.measurements.items()}
+        self.paths = sorted((p for p in res.measurements if p not in known), key=lambda p: (times[p], p))
+        if self.session:
+            self.session.close()
+        self.session = SortSession(res.measurements, res.verdicts)
+        self.session.retrain()
+        self.i = 0
+        if not self.paths:
+            self.info.setText("Every photo in this folder is already sorted. Choose another folder.")
+            return
+        self.info.setText(f"{len(self.paths):,} photos to sort. Keep (P), or a reason button (1-9) to reject.")
+        self._enable(True)
+        self._show()
+
+    def _show(self):
+        if self.i >= len(self.paths):
+            self.photo.setText("All done. Press \"Finish and learn\".")
+            self._enable(False)
+            self.back_btn.setEnabled(True)
+            return
+        p = self.paths[self.i]
+        self.head.setText(f"Photo {self.i + 1:,} of {len(self.paths):,}")
+        for q in self.paths[self.i:self.i + 3]:
+            if q not in self.images:
+                self.images[q] = QImage()
+                QThreadPool.globalInstance().start(DetailLoader(q, self.sink))
+        self._paint()
+        g = self.session.guess(p) if self.session else None
+        if g:
+            col = theme.KEEP if g[0] == KEEP else theme.REJECT
+            self.guess_lbl.setText(f'My guess: <b style="color:{col}">{"Keep" if g[0] == KEEP else "Reject"}</b> '
+                                   f'({g[1]:.0%} sure)')
+        else:
+            left = max(0, 100 - (self.session.answers if self.session else 0))
+            self.guess_lbl.setText(f"Learning… I start guessing after {left} more photos." if left else
+                                   "Learning… I need at least 30 kept and 30 rejected photos to start guessing.")
+        r = self.session.match_rate() if self.session else None
+        self.score.setText(f"Matches you {r:.0%} of the last {len(self.session.recent)}" if r is not None else
+                           (f"{self.session.answers:,} sorted" if self.session else ""))
+
+    def _paint(self):
+        if self.i >= len(self.paths):
+            return
+        img = self.images.get(self.paths[self.i])
+        if img is None or img.isNull():
+            self.photo.setText("Loading…")
+        else:
+            self.photo.setPixmap(QPixmap.fromImage(img).scaled(self.photo.size(), Qt.KeepAspectRatio,
+                                                               Qt.SmoothTransformation))
+
+    def _loaded(self, path: str, img: QImage):
+        self.images[path] = img
+        if len(self.images) > 12:
+            for k in list(self.images)[:4]:
+                if k not in self.paths[self.i:self.i + 3]:
+                    self.images.pop(k, None)
+        if self.i < len(self.paths) and path == self.paths[self.i]:
+            self._paint()
+
+    def _answer(self, keep: bool, reason: str | None):
+        if not self.session or self.i >= len(self.paths):
+            return
+        self.session.answer(self.paths[self.i], keep, reason)
+        self.i += 1
+        self._show()
+
+    def _back(self):
+        if self.i > 0:
+            self.i -= 1
+            self._show()
+
+    def _finish(self):
+        from .. import style
+
+        if self.session:
+            self.session.close()
+            self.session = None
+        try:
+            style.train_all()
+            QMessageBox.information(self, APP_NAME, "Learned your style. The next cull uses it.")
+        except Exception as e:
+            QMessageBox.information(self, APP_NAME, f"Saved your answers. To learn, it still needs more: {e}")
+        self.accept()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._paint()
+
+    def reject(self):
+        if self.session:
+            self.session.close()
+            self.session = None
+        super().reject()
 
 
 class TeachWorker(QObject):
@@ -500,7 +896,14 @@ class CloserDialog(QDialog):
             col.addWidget(_label(it.name + ("   ★ best" if it.best else ""), "h3"))
             verdict = _label("", None)
             col.addWidget(verdict)
-            why = _label("<br>".join(it.reasons[:3]) or it.checked, "muted", wrap=True)
+            text = "<br>".join(it.reasons[:3]) or it.checked
+            if len(self.items) > 1 and it is not self.items[0]:
+                from ..decide import why_not
+
+                lines = why_not(self.items[0].path, it.path, measurements)
+                text += (f'<br><b style="color:{theme.TEXT}">Why not this one?</b><br>' +
+                         "<br>".join(f"• {l}" for l in lines))
+            why = _label(text, "muted", wrap=True)
             why.setTextFormat(Qt.RichText)
             col.addWidget(why)
             faces = QHBoxLayout()
@@ -780,6 +1183,10 @@ class TeachDialog(QDialog):
         self.ask_btn.setToolTip("Tell PickPerfect why you rejected the photos it could not explain")
         self.ask_btn.clicked.connect(self._ask)
         btns.addWidget(self.ask_btn)
+        sort_btn = QPushButton("Teach me by sorting…")
+        sort_btn.setToolTip("Sort an unsorted folder here (Keep / Reject with a reason); it learns while you work.")
+        sort_btn.clicked.connect(lambda: (SortTeachDialog(self).exec(), self._show_current()))
+        btns.addWidget(sort_btn)
         btns.addStretch()
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
@@ -1002,6 +1409,133 @@ class HistoryDialog(QDialog):
         lay.addWidget(close, alignment=Qt.AlignRight)
 
 
+def _profiles_active():
+    try:
+        from ..profiles import active
+
+        return active()
+    except Exception:
+        return None
+
+
+class ProfileDialog(QDialog):
+    """Photographer profiles, taste packs and the setup checklist (for setting up each customer)."""
+
+    def __init__(self, parent=None):
+        from .. import profiles
+
+        super().__init__(parent)
+        self.pr = profiles
+        self.setWindowTitle(f"{APP_NAME} · Photographer profiles")
+        self.resize(640, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("Photographer profiles", "h2"))
+        lay.addWidget(_label("Each photographer gets their own taste (Teach me), reasons, server and history. "
+                             "Switch here before culling their shoot.", "muted", wrap=True))
+        row = QHBoxLayout()
+        self.pick = QComboBox()
+        self.pick.activated.connect(self._switch)
+        row.addWidget(self.pick, 1)
+        new = QPushButton("New profile…")
+        new.clicked.connect(self._new)
+        row.addWidget(new)
+        lay.addLayout(row)
+        packs = QHBoxLayout()
+        exp = QPushButton("Save taste pack…")
+        exp.setToolTip("One small file with this photographer's learning, to copy to another laptop.\n"
+                       "Server keys are never included.")
+        exp.clicked.connect(self._export)
+        imp = QPushButton("Load taste pack…")
+        imp.clicked.connect(self._import)
+        packs.addWidget(exp)
+        packs.addWidget(imp)
+        packs.addStretch()
+        lay.addLayout(packs)
+        lay.addWidget(_label("Setup checklist", "h3"))
+        self.check = _label("", None, wrap=True)
+        self.check.setTextFormat(Qt.RichText)
+        lay.addWidget(self.check)
+        lay.addStretch()
+        close = QPushButton("Done")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, alignment=Qt.AlignRight)
+        self._refresh()
+
+    def _refresh(self):
+        self.pick.clear()
+        act = self.pr.active()
+        for p in self.pr.all_profiles():
+            self.pick.addItem(f"{p.name}  ·  {p.camera_brand}" + (f"  ·  {p.studio}" if p.studio else ""), p.slug)
+        if act:
+            self.pick.setCurrentIndex(max(0, self.pick.findData(act.slug)))
+        lines = []
+        for step, done, how in self.pr.setup_checklist():
+            mark = f'<span style="color:{theme.KEEP}">✓</span>' if done else f'<span style="color:{theme.MUTED}">○</span>'
+            lines.append(f"{mark}  {step}" + ("" if done else f'<br><span style="color:{theme.MUTED}">'
+                                                              f'&nbsp;&nbsp;&nbsp;&nbsp;{how}</span>'))
+        self.check.setText("<br>".join(lines))
+
+    def _switch(self, i: int):
+        self.pr.set_active(self.pick.itemData(i))
+        self._refresh()
+
+    def _new(self):
+        from PySide6.QtWidgets import QFormLayout
+
+        from ..important import WEDDING_STYLES
+
+        d = QDialog(self)
+        d.setWindowTitle("New photographer profile")
+        f = QFormLayout(d)
+        name, studio = QLineEdit(), QLineEdit()
+        brand, wstyle = QComboBox(), QComboBox()
+        brand.addItems(self.pr.CAMERA_BRANDS)
+        wstyle.addItems(list(WEDDING_STYLES))
+        f.addRow("Photographer name", name)
+        f.addRow("Studio (optional)", studio)
+        f.addRow("Camera brand", brand)
+        f.addRow("Usual wedding style", wstyle)
+        ok = QPushButton("Create")
+        ok.setObjectName("primary")
+        ok.clicked.connect(d.accept)
+        f.addRow("", ok)
+        if d.exec() != QDialog.Accepted:
+            return
+        try:
+            self.pr.create(name.text(), brand.currentText(), studio.text(), wstyle.currentText())
+        except ValueError as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self._refresh()
+
+    def _export(self):
+        p = self.pr.active()
+        if not p:
+            QMessageBox.information(self, APP_NAME, "Make a profile first.")
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Save taste pack", str(Path.home() / f"{p.slug}.ppk"),
+                                             "Taste pack (*.ppk)")
+        if out:
+            try:
+                path = self.pr.export_pack(p, Path(out))
+                QMessageBox.information(self, APP_NAME, f"Saved {path.name}. Copy it to the other laptop and use "
+                                        "Load taste pack there.")
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"Could not save the taste pack:\n{e}")
+        self._refresh()
+
+    def _import(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Load taste pack", str(Path.home()), "Taste pack (*.ppk)")
+        if f:
+            try:
+                p = self.pr.import_pack(Path(f))
+                QMessageBox.information(self, APP_NAME, f"Loaded {p.name}'s taste. It is now the active profile.\n"
+                                        "Type the second AI key again in Second AI settings if they use one.")
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"Could not load the taste pack:\n{e}")
+        self._refresh()
+
+
 class HomePage(QWidget):
     start = Signal(Path, str, str, bool)
 
@@ -1024,6 +1558,12 @@ class HomePage(QWidget):
         hist.setToolTip("Everything PickPerfect did: every shoot, date, Keep / Review / Reject counts and every move.")
         hist.clicked.connect(lambda: HistoryDialog(None, self).exec())
         head.addWidget(hist)
+        self.profile_btn = QPushButton()
+        self.profile_btn.setToolTip("Photographer profiles: each photographer's own taste, reasons and server.\n"
+                                    "Save or load a taste pack, and the setup checklist.")
+        self.profile_btn.clicked.connect(self._profiles)
+        self._show_profile()
+        head.addWidget(self.profile_btn)
         head.addWidget(teach)
         tag = _label("Finds blurry, shaky, closed-eye and duplicate photos, and picks the best of every burst. "
                      "Fully offline: your photos never leave this PC.", "muted", wrap=True)
@@ -1053,6 +1593,25 @@ class HomePage(QWidget):
         row1.addWidget(self.shoot)
         grid.addLayout(row1)
 
+        from ..important import WEDDING_STYLES
+
+        self.style_row = QWidget()
+        rs = QHBoxLayout(self.style_row)
+        rs.setContentsMargins(0, 0, 0, 0)
+        rs.addWidget(_label("Wedding style"))
+        rs.addStretch()
+        self.wstyle = QComboBox()
+        self.wstyle.setToolTip("Which rituals are the ⭐ very important moments (never rejected, best 2-3 kept).")
+        for k in WEDDING_STYLES:
+            self.wstyle.addItem(k, k)
+        prof = _profiles_active()
+        last_w = settings.value("wedding_style", prof.wedding_style if prof else "Tamil Hindu")
+        self.wstyle.setCurrentIndex(max(0, self.wstyle.findData(last_w)))
+        rs.addWidget(self.wstyle)
+        grid.addWidget(self.style_row)
+        self.shoot.currentIndexChanged.connect(lambda _i: self.style_row.setVisible(self.shoot.currentData() == "wedding"))
+        self.style_row.setVisible(self.shoot.currentData() == "wedding")
+
         row2 = QHBoxLayout()
         row2.addWidget(_label("How strict"))
         row2.addStretch()
@@ -1075,6 +1634,9 @@ class HomePage(QWidget):
         self.recursive = QCheckBox("Include sub-folders")
         self.recursive.setChecked(settings.value("recursive", "false") == "true")
         grid.addWidget(self.recursive)
+        self.overnight = QCheckBox("Overnight: keep the PC awake while it works, then put it to sleep when finished")
+        self.overnight.setToolTip("For big shoots: start it before bed. Results are saved, and the PC sleeps when done.")
+        grid.addWidget(self.overnight)
         outer.addWidget(card)
 
         bottom = QHBoxLayout()
@@ -1124,6 +1686,17 @@ class HomePage(QWidget):
             QMessageBox.warning(self, APP_NAME, f"Some files could not be moved back:\n{e}")
         self.set_folder(self.folder)
 
+    def _show_profile(self):
+        p = _profiles_active()
+        self.profile_btn.setText(f"👤 {p.name}" if p else "👤 Set up a profile")
+
+    def _profiles(self):
+        ProfileDialog(self).exec()
+        self._show_profile()
+        p = _profiles_active()
+        if p:
+            self.wstyle.setCurrentIndex(max(0, self.wstyle.findData(p.wedding_style)))
+
     def _go(self):
         if not self.folder:
             return
@@ -1143,7 +1716,66 @@ class HomePage(QWidget):
         self.settings.setValue("shoot", shoot)
         self.settings.setValue("strictness", strict)
         self.settings.setValue("recursive", "true" if self.recursive.isChecked() else "false")
+        self.settings.setValue("wedding_style", self.wstyle.currentData())
         self.start.emit(self.folder, shoot, strict, self.recursive.isChecked())
+
+
+class LiveStrip(QListWidget):
+    """The folder going past while it is read: each photo with its first-look Keep / Review /
+    Reject. Final answers come after similar frames and moments are compared."""
+    MAX = 400
+    TW, TH = 132, 96
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListView.IconMode)
+        self.setFlow(QListView.LeftToRight)
+        self.setWrapping(False)
+        self.setMovement(QListView.Static)
+        self.setIconSize(QSize(self.TW, self.TH + 20))
+        self.setFixedHeight(self.TH + 52)
+        self.setSpacing(4)
+        self.setHorizontalScrollMode(QListView.ScrollPerPixel)
+        self.setSelectionMode(QListWidget.NoSelection)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.folder: Path | None = None
+        self.counts: dict[str, int] = {}
+
+    def restart(self, folder: Path) -> None:
+        self.clear()
+        self.folder = folder
+        self.counts = {}
+
+    def add(self, path: str, verdict: str, stage: str, reason: str) -> None:
+        self.counts[verdict] = self.counts.get(verdict, 0) + 1
+        canvas = QPixmap(self.TW, self.TH + 20)
+        canvas.fill(QColor(theme.PANEL))
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.Antialiasing)
+        img = QImage(str(thumb_path(self.folder, path))) if self.folder else QImage()
+        if not img.isNull():
+            sc = img.scaled(self.TW, self.TH, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            p.drawImage((self.TW - sc.width()) // 2, (self.TH - sc.height()) // 2, sc)
+        col = QColor(theme.VERDICT_COLOR.get(verdict, theme.ERROR))
+        p.fillRect(0, self.TH, self.TW, 20, col)
+        p.setPen(QColor("#0B0C10"))
+        f = QFont(p.font())
+        f.setBold(True)
+        f.setPointSizeF(8)
+        p.setFont(f)
+        label = theme.VERDICT_LABEL.get(verdict, verdict)
+        if stage and verdict != KEEP:
+            label += f" · {stage}"
+        p.drawText(QRect(4, self.TH, self.TW - 8, 20), Qt.AlignCenter,
+                   p.fontMetrics().elidedText(label, Qt.ElideRight, self.TW - 8))
+        p.end()
+        it = QListWidgetItem(QIcon(canvas), "")
+        it.setToolTip(f"{Path(path).name}\n{label}" + (f"\n{reason}" if reason else ""))
+        it.setSizeHint(QSize(self.TW + 6, self.TH + 26))
+        self.addItem(it)
+        while self.count() > self.MAX:
+            self.takeItem(0)
+        self.scrollToBottom()
 
 
 class ScanPage(QWidget):
@@ -1152,10 +1784,16 @@ class ScanPage(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("page")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(80, 80, 80, 80)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        body = QWidget()
+        outer.addWidget(body, 1)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(80, 60, 80, 20)
         lay.addStretch()
         self.title = _label("Analysing photos…", "h2")
+        self.stage_lbl = _label("", None)
+        self.stage_lbl.setStyleSheet(f"color: {theme.ACCENT}; font-weight: 600;")
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
         self.info = _label("", "muted")
@@ -1164,6 +1802,7 @@ class ScanPage(QWidget):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.clicked.connect(self._stop)
         lay.addWidget(self.title)
+        lay.addWidget(self.stage_lbl)
         lay.addSpacing(10)
         lay.addWidget(self.bar)
         lay.addWidget(self.info)
@@ -1171,10 +1810,32 @@ class ScanPage(QWidget):
         lay.addWidget(self.hint)
         lay.addWidget(self.stop_btn, alignment=Qt.AlignLeft)
         lay.addStretch()
+        strip_box = QFrame()
+        strip_box.setObjectName("card")
+        sb = QVBoxLayout(strip_box)
+        sb.setContentsMargins(14, 8, 14, 8)
+        self.strip_info = _label("Live: each photo's first look appears here as it is read. The final answer comes "
+                                 "after similar frames and moments are compared.", "muted", wrap=True)
+        sb.addWidget(self.strip_info)
+        self.strip = LiveStrip()
+        sb.addWidget(self.strip)
+        outer.addWidget(strip_box)
         self._t0 = time.monotonic()
         self._first: int | None = None
 
+    def add_photo(self, path: str, verdict: str, stage: str, reason: str) -> None:
+        self.strip.add(path, verdict, stage, reason)
+        c = self.strip.counts
+        self.strip_info.setText("Live first look:  " + "   ·   ".join(
+            f"{theme.VERDICT_LABEL.get(k, k)} {c.get(k, 0):,}" for k in (KEEP, REVIEW, REJECT) if c.get(k)) +
+            "   (final answer after similar frames and moments are compared)")
+
+    def set_stage(self, text: str) -> None:
+        self.stage_lbl.setText(text)
+
     def begin(self, folder: Path):
+        self.strip.restart(folder)
+        self.stage_lbl.setText("")
         self.title.setText(f"Analysing {folder.name}…")
         self.bar.setRange(0, 0)
         self.info.setText("Getting ready…")
@@ -1209,10 +1870,26 @@ class ScanPage(QWidget):
         self.cancel.emit()
 
 
+def _fixed_pixmap(pm: QPixmap, entry: dict) -> QPixmap:
+    """The preview with Brightness fix / Straighten applied, so the photographer sees the result."""
+    import numpy as np
+
+    from ..fixes import render
+
+    img = pm.toImage().convertToFormat(QImage.Format_RGB888)
+    w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+    arr = np.frombuffer(img.constBits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 3].reshape(h, w, 3)
+    out = np.ascontiguousarray(render(arr[:, :, ::-1].copy(), entry)[:, :, ::-1])
+    q = QImage(out.data, w, h, 3 * w, QImage.Format_RGB888)
+    return QPixmap.fromImage(q.copy())
+
+
 class DetailPanel(QFrame):
     decide = Signal(str)
     jump = Signal(str)
     closer = Signal()
+    fix = Signal(str)          # "exposure" | "straighten" | "undo"
+    rate_reason = Signal(bool)  # the photographer agrees (True) or not with the reason shown
 
     def __init__(self):
         super().__init__()
@@ -1233,8 +1910,36 @@ class DetailPanel(QFrame):
         lay.addWidget(self.name)
         lay.addWidget(self.verdict)
         lay.addWidget(self.reasons)
+        fixes = QHBoxLayout()
+        self.bright_btn = QPushButton("☀ Brightness fix")
+        self.bright_btn.setToolTip("Brightens the photo the way Lightroom would (Exposure).\n"
+                                   "The photo itself is not changed: the setting is saved for Lightroom.")
+        self.bright_btn.clicked.connect(lambda: self.fix.emit("exposure"))
+        self.straight_btn = QPushButton("⟲ Straighten")
+        self.straight_btn.setToolTip("Levels the horizon and crops the empty corners (Lightroom crop angle).\n"
+                                     "The photo itself is not changed.")
+        self.straight_btn.clicked.connect(lambda: self.fix.emit("straighten"))
+        self.unfix_btn = QPushButton("Undo fix")
+        self.unfix_btn.clicked.connect(lambda: self.fix.emit("undo"))
+        for b in (self.bright_btn, self.straight_btn, self.unfix_btn):
+            fixes.addWidget(b)
+        lay.addLayout(fixes)
+        rate = QHBoxLayout()
+        self.rate_lbl = _label("Is the reason right?", "muted")
+        self.up_btn = QPushButton("👍")
+        self.down_btn = QPushButton("👎")
+        for b, good in ((self.up_btn, True), (self.down_btn, False)):
+            b.setFixedWidth(52)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, g=good: self.rate_reason.emit(g))
+        rate.addWidget(self.rate_lbl)
+        rate.addStretch()
+        rate.addWidget(self.up_btn)
+        rate.addWidget(self.down_btn)
+        lay.addLayout(rate)
         btns = QHBoxLayout()
-        for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"), (REJECT, "Reject  (X)", "reject")]:
+        for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"),
+                               (DUPLICATE, "Duplicate  (D)", "duplicate"), (REJECT, "Reject  (X)", "reject")]:
             b = QPushButton(text)
             b.setObjectName(obj)
             b.clicked.connect(lambda _=False, k=key: self.decide.emit(k))
@@ -1244,8 +1949,26 @@ class DetailPanel(QFrame):
         self.closer_btn.setToolTip("Zoom into every face, and compare similar frames side by side.")
         self.closer_btn.clicked.connect(self.closer.emit)
         lay.addWidget(self.closer_btn)
-        self.hint = _label("Arrow keys to move  ·  P / R / X to decide  ·  C to look closer", "muted")
+        self.hint = _label("Arrow keys to move  ·  P / R / D / X to decide  ·  C to look closer", "muted")
         lay.addWidget(self.hint)
+
+    def show_fixes(self, it: "Item | None", applied: dict | None, rated: bool | None) -> None:
+        applied = applied or {}
+        ok = bool(it and not it.error)
+        ev = (it.fix.get("exposure") if it else None)
+        ang = (it.fix.get("straighten") if it else None)
+        self.bright_btn.setVisible(ok and (ev is not None or "exposure" in applied))
+        self.straight_btn.setVisible(ok and (ang is not None or "straighten" in applied))
+        if ev is not None:
+            self.bright_btn.setText(f"☀ Brightness fix {ev:+.1f} EV" + ("  ✓" if "exposure" in applied else ""))
+        if ang is not None:
+            self.straight_btn.setText(f"⟲ Straighten {abs(ang):.1f}°" + ("  ✓" if "straighten" in applied else ""))
+        self.unfix_btn.setVisible(ok and bool(applied))
+        has_reason = ok and bool(it.reasons)
+        for w in (self.rate_lbl, self.up_btn, self.down_btn):
+            w.setVisible(has_reason)
+        self.up_btn.setChecked(rated is True)
+        self.down_btn.setChecked(rated is False)
 
     def show_item(self, it: "Item | None", pm: QPixmap | None, overridden: bool):
         if it is None:
@@ -1273,6 +1996,15 @@ class DetailPanel(QFrame):
             self.reasons.setText(f'<span style="color:{theme.MUTED}">{it.checked or "No problems found."}</span>')
         if it.people and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.TEXT}">👥 {it.people}</span>')
+        if it.tags and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">🏷 '
+                                 f'{" · ".join(it.tags)}</span>')
+        if it.doubts and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">How sure: '
+                                 f'{it.confidence:.0%}  ·  needs a second look</span>')
+        if it.stage and it.verdict != KEEP and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Found at stage: '
+                                 f'{it.stage}</span>')
         if it.taste is not None and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">Matches your style: '
                                  f'{it.taste:.0%}</span>')
@@ -1290,8 +2022,12 @@ class ResultsPage(QWidget):
         self.setObjectName("page")
         self.result: ScanResult | None = None
         self.overrides: dict[str, str] = {}
+        self.fixes: dict[str, dict] = {}
+        self.ratings: dict[str, bool] = {}
         self.target: dict[str, str] = {}   # from "Keep best N"; not learned from
         self.kind = "wedding"              # type of shoot, for naming moments
+        self.strictness = "normal"
+        self._levels: dict[str, dict] = {}  # strictness -> verdicts, worked out in the background
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 14, 20, 14)
@@ -1323,7 +2059,19 @@ class ResultsPage(QWidget):
         menu.addAction("Shoot report (opens in your browser)", self._report)
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
         menu.addSeparator()
-        menu.addAction("Simple sort into 1_Keep / 2_Review / 3_Reject folders", self._move)
+        menu.addAction("Main people (bride, groom, family)…", self._key_people)
+        menu.addAction("Second AI settings…", lambda: SecondAIDialog(self).exec())
+        menu.addAction("Accuracy: how well it matches you", lambda: AccuracyDialog(
+            self.result, len(self.overrides), self).exec())
+        menu.addSeparator()
+        menu.addAction("Video stills: best frames from the videos", self._video_stills)
+        menu.addAction("Training pack: small copies + your decisions…", self._training_pack)
+        menu.addSeparator()
+        menu.addAction("Straighten all tilted photos", lambda: self._fix_all("straighten"))
+        menu.addAction("Brightness fix on all dark photos", lambda: self._fix_all("exposure"))
+        menu.addAction("Take all fixes off", self._unfix_all)
+        menu.addSeparator()
+        menu.addAction("Simple sort into Keep / Review / Duplicates / Reject folders", self._move)
         more.setMenu(menu)
         self.more_btn = more
         top.addWidget(more)
@@ -1334,7 +2082,7 @@ class ResultsPage(QWidget):
 
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
-        self._tab_keys = ["all", KEEP, REVIEW, REJECT]
+        self._tab_keys = ["all", KEEP, REVIEW, DUPLICATE, REJECT]
         for _ in self._tab_keys:
             self.tabs.addTab("")
         self.tabs.currentChanged.connect(lambda i: self._set_filter(self._tab_keys[i]))
@@ -1349,6 +2097,16 @@ class ResultsPage(QWidget):
                                    "so no moment is lost.")
         self.rescue_btn.clicked.connect(self._rescue)
         tabs_row.addWidget(self.rescue_btn)
+        self.strict_box = QComboBox()
+        self.strict_box.setToolTip("How strict the cull is. Each choice shows how many photos it keeps;\n"
+                                   "your own changes are kept when you switch.")
+        self.strict_box.activated.connect(self._pick_strictness)
+        tabs_row.addWidget(self.strict_box)
+        self.ai_btn = QPushButton("AI check")
+        self.ai_btn.setToolTip("Send only the doubtful photos (small JPG copies) to your second AI server.\n"
+                               "The cost is shown first, and it stops at your spending limit.")
+        self.ai_btn.clicked.connect(self._ai_check)
+        tabs_row.addWidget(self.ai_btn)
         lay.addLayout(tabs_row)
 
         body = QHBoxLayout()
@@ -1364,6 +2122,8 @@ class ResultsPage(QWidget):
         self.detail = DetailPanel()
         self.detail.decide.connect(self._decide)
         self.detail.closer.connect(self._closer)
+        self.detail.fix.connect(self._fix)
+        self.detail.rate_reason.connect(self._rate_reason)
         body.addWidget(self.detail)
         lay.addLayout(body, 1)
 
@@ -1371,16 +2131,21 @@ class ResultsPage(QWidget):
         a.setShortcut(QKeySequence("C"))
         a.triggered.connect(self._closer)
         self.addAction(a)
-        for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("X", REJECT), ("3", REJECT)]:
+        for key, verdict in [("P", KEEP), ("1", KEEP), ("R", REVIEW), ("2", REVIEW), ("D", DUPLICATE), ("3", DUPLICATE),
+                             ("X", REJECT), ("4", REJECT)]:
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(lambda _=False, v=verdict: self._decide(v))
             self.addAction(a)
         self.model: ResultsModel | None = None
 
-    def load(self, res: ScanResult):
+    def load(self, res: ScanResult, preview: bool = True):
+        from .. import feedback, fixes as _fixes
+
         self.result = res
         self.overrides = overrides.load(res.folder)
+        self.fixes = _fixes.load(res.folder)
+        self.ratings = feedback.load_ratings(res.folder)
         self.target = {}
         self.model = ResultsModel(res.folder)
         items = []
@@ -1393,9 +2158,23 @@ class ResultsPage(QWidget):
                               settings=_settings(res.measurements.get(path, {}))))
             if v.notes:
                 items[-1].checked = " ".join(v.notes)
+            it = items[-1]
+            it.rank = getattr(v, "group_rank", 0) or 0
+            it.confidence = getattr(v, "confidence", 1.0)
+            it.doubts = list(getattr(v, "doubts", []) or [])
+            it.fix = dict(getattr(v, "fix", {}) or {})
+            it.stage = getattr(v, "stage", "") or ""
+            it.tags = list(getattr(v, "tags", []) or [])
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
         items.sort(key=lambda i: i.name.lower())
+        # similar frames sit together (picks first) where the group's first photo is
+        first: dict[int, str] = {}
+        for i in items:
+            if i.group is not None and i.group_size > 1:
+                first.setdefault(i.group, i.name.lower())
+        items.sort(key=lambda i: (first.get(i.group, i.name.lower()) if i.group_size > 1 else i.name.lower(),
+                                  0 if i.group_size < 2 else (i.rank or 99), i.name.lower()))
         self.model.set_items(items)
         self.model._sink.loaded.connect(lambda k, _i: self._maybe_refresh_detail(k))
         self.view.setModel(self.model)
@@ -1406,20 +2185,37 @@ class ResultsPage(QWidget):
         if items:
             self.view.setCurrentIndex(self.model.index(0))
         self.view.setFocus()
+        if preview:
+            self._strict_preview()
 
     def _update_counts(self):
         items = self.model.all
-        c = {k: sum(1 for i in items if i.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+        c = {k: sum(1 for i in items if i.verdict == k) for k in (KEEP, REVIEW, DUPLICATE, REJECT)}
         self.tabs.setTabText(0, f"All  {len(items):,}")
         self.tabs.setTabText(1, f"Keep  {c[KEEP]:,}")
         self.tabs.setTabText(2, f"Review  {c[REVIEW]:,}")
-        self.tabs.setTabText(3, f"Reject  {c[REJECT]:,}")
+        self.tabs.setTabText(3, f"Duplicate review  {c[DUPLICATE]:,}")
+        self.tabs.setTabText(4, f"Reject  {c[REJECT]:,}")
         if self.result:
             from ..decide import rescue_candidates, why_summary
 
             eff = {i.path: i.verdict for i in items if not i.error}
             top = why_summary(self.result.verdicts, eff)[:5]
-            self.why.setText(("Rejected for: " + "  ·  ".join(f"{name} {n:,}" for name, n in top)) if top else "")
+            why = ("Rejected for: " + "  ·  ".join(f"{name} {n:,}" for name, n in top)) if top else ""
+            need = sum(1 for i in items if i.doubts and not i.error)
+            if need:
+                why = (f"{need:,} of {len(items):,} need an AI check"
+                       + ("   ·   " + why if why else ""))
+            warn = getattr(self.result, "warnings", None) or []
+            if warn:
+                why = f"⚠ {len(warn)} coverage warning{'s' if len(warn) > 1 else ''}   ·   " + why
+            self.why.setToolTip("\n".join(warn) + ("\n\n" if warn else "") + "Why photos were rejected, most common first.")
+            self.why.setText(why)
+            from ..second_ai import needs_check
+
+            need_ai = len(needs_check(self.result.verdicts))
+            self.ai_btn.setText(f"AI check {need_ai:,}" if need_ai else "AI check")
+            self.ai_btn.setEnabled(need_ai > 0)
             n = len(rescue_candidates(self.result.verdicts, eff))
             self.rescue_btn.setText(f"Rescue {n:,}" if n else "Rescue")
             self.rescue_btn.setEnabled(n > 0)
@@ -1439,7 +2235,275 @@ class ResultsPage(QWidget):
     def _show(self, ix):
         it = ix.data(Qt.UserRole) if ix.isValid() else None
         pm = self.model.pixmap(it.path) if it else None
+        applied = self.fixes.get(it.path) if it else None
+        if pm is not None and applied:
+            pm = _fixed_pixmap(pm, applied)
         self.detail.show_item(it, pm, bool(it and it.path in self.overrides))
+        self.detail.show_fixes(it, applied, self.ratings.get(it.path) if it else None)
+
+    def _fix(self, kind: str):
+        from .. import fixes as _fixes
+
+        it = self._current()
+        if not it or it.error or not self.result:
+            return
+        try:
+            if kind == "undo":
+                _fixes.undo(self.result.folder, it.path)
+            elif kind == "exposure":
+                _fixes.apply(self.result.folder, it.path, exposure=it.fix.get("exposure"))
+            elif kind == "straighten":
+                _fixes.apply(self.result.folder, it.path, straighten=it.fix.get("straighten"))
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not save the fix for {it.name}:\n{e}")
+        self.fixes = _fixes.load(self.result.folder)
+        self._show(self.view.currentIndex())
+
+    def _fix_all(self, kind: str):
+        from .. import fixes as _fixes
+
+        if not self.result:
+            return
+        todo = [i for i in self.model.all if not i.error and i.fix.get(kind) is not None
+                and kind not in self.fixes.get(i.path, {}) and i.verdict != REJECT]
+        if not todo:
+            QMessageBox.information(self, APP_NAME, "No photos need this fix.")
+            return
+        failed = 0
+        for i in todo:
+            try:
+                _fixes.apply(self.result.folder, i.path, **{kind: i.fix[kind]})
+            except Exception:
+                failed += 1
+        self.fixes = _fixes.load(self.result.folder)
+        what = "Straightened" if kind == "straighten" else "Brightened"
+        QMessageBox.information(self, APP_NAME, f"{what} {len(todo) - failed:,} photos (saved for Lightroom; "
+                                f"the photos themselves are not changed)." + (f"\n{failed} could not be saved." if failed else ""))
+        self._show(self.view.currentIndex())
+
+    def _unfix_all(self):
+        from .. import fixes as _fixes
+
+        if self.result:
+            n = _fixes.undo_all(self.result.folder)
+            self.fixes = {}
+            QMessageBox.information(self, APP_NAME, f"Took the fixes off {n:,} photos.")
+            self._show(self.view.currentIndex())
+
+    STRICT_NAMES = {"gentle": "Gentle", "normal": "Normal", "strict": "Strict"}
+
+    def _strict_preview(self):
+        """Work out, in the background, how many photos each strictness keeps."""
+        from ..decide import decide_all
+        from ..reasons import ReasonModel
+        from ..style import StyleModel
+
+        res, kind = self.result, self.kind
+        self._levels = {self.strictness: res.verdicts}
+        self._fill_strict_box()
+
+        def work(_prog):
+            sm, rm = StyleModel.load(), ReasonModel.load()
+            style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+            return {k: decide_all(res.measurements, get_preset(kind, k, style), sm, rm)
+                    for k in self.STRICT_NAMES if k != self.strictness}
+
+        self._sp_thread = QThread()
+        self._sp_worker = _FnWorker(work)
+        self._sp_worker.moveToThread(self._sp_thread)
+        self._sp_thread.started.connect(self._sp_worker.run)
+
+        def done(levels):
+            if self.result is res:
+                self._levels.update(levels)
+                self._fill_strict_box()
+
+        self._sp_worker.finished.connect(done, Qt.QueuedConnection)
+        self._sp_worker.finished.connect(self._sp_thread.quit)
+        self._sp_worker.failed.connect(self._sp_thread.quit)
+        self._sp_thread.start()
+
+    def _fill_strict_box(self):
+        self.strict_box.blockSignals(True)
+        self.strict_box.clear()
+        for k, name in self.STRICT_NAMES.items():
+            v = self._levels.get(k)
+            if v is None:
+                text = f"{name} · working out…"
+            else:
+                keeps = sum(1 for p, x in v.items() if self.overrides.get(p, x.verdict) == KEEP)
+                text = f"{name} · keeps {keeps:,}"
+            self.strict_box.addItem(text, k)
+        self.strict_box.setCurrentIndex(list(self.STRICT_NAMES).index(self.strictness))
+        self.strict_box.blockSignals(False)
+
+    def _pick_strictness(self, i: int):
+        k = self.strict_box.itemData(i)
+        if k == self.strictness or k not in self._levels or not self.result:
+            self._fill_strict_box()
+            return
+        self.strictness = k
+        self.result.verdicts = self._levels[k]
+        levels = self._levels
+        self.load(self.result, preview=False)
+        self._levels = levels
+        self._fill_strict_box()
+
+    def _key_people(self):
+        if not self.result:
+            return
+        if KeyPeopleDialog(self.result, self).exec() != QDialog.Accepted:
+            return
+        from ..decide import decide_all
+        from ..reasons import ReasonModel
+        from ..scan import load_key_people
+        from ..style import StyleModel
+
+        style = QSettings(ORG, APP_NAME).value("wedding_style", "Tamil Hindu")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.result.verdicts = decide_all(self.result.measurements, get_preset(self.kind, self.strictness, style),
+                                              StyleModel.load(), ReasonModel.load(),
+                                              key_identities=load_key_people(self.result.folder))
+            try:
+                from ..extras import coverage_warnings
+
+                self.result.warnings = coverage_warnings(self.result.measurements, self.result.verdicts)
+            except Exception:
+                pass
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.load(self.result)
+
+    def _video_stills(self):
+        from ..videostills import OUT_DIR, make_stills
+
+        if not self.result:
+            return
+        folder = self.result.folder
+        dlg = QProgressDialog("Finding the best frames in the videos…", "Stop", 0, 0, self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._vs_thread = QThread()
+        self._vs_worker = _FnWorker(lambda prog: make_stills(folder, prog, lambda: stop["v"]))
+        self._vs_worker.moveToThread(self._vs_thread)
+        self._vs_thread.started.connect(self._vs_worker.run)
+        self._vs_worker.progress.connect(lambda d, t: (dlg.setMaximum(t), dlg.setValue(d)), Qt.QueuedConnection)
+
+        def done(out):
+            dlg.close()
+            nv, ns = out
+            QMessageBox.information(self, APP_NAME, "No videos in this shoot." if not nv else
+                                    f"Saved {ns:,} stills from {nv:,} videos in the \"{OUT_DIR}\" folder. "
+                                    "The videos were not changed.")
+
+        self._vs_worker.finished.connect(done, Qt.QueuedConnection)
+        self._vs_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._vs_worker.finished.connect(self._vs_thread.quit)
+        self._vs_worker.failed.connect(self._vs_thread.quit)
+        self._vs_thread.start()
+
+    def _training_pack(self):
+        from ..trainpack import make_pack
+
+        if not self.result:
+            return
+        out = QFileDialog.getExistingDirectory(self, "Where to save the training pack (an empty folder or a USB drive)")
+        if not out:
+            return
+        final = self.effective()
+        res = self.result
+        dlg = QProgressDialog("Making the training pack…", "Stop", 0, len(res.verdicts), self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._tp_thread = QThread()
+        self._tp_worker = _FnWorker(lambda prog: make_pack(res, final, Path(out), prog, lambda: stop["v"]))
+        self._tp_worker.moveToThread(self._tp_thread)
+        self._tp_thread.started.connect(self._tp_worker.run)
+        self._tp_worker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
+
+        def done(path):
+            dlg.close()
+            QMessageBox.information(self, APP_NAME, f"Training pack saved:\n{path}\n\nIt has small JPG copies, the "
+                                    "measurements and every Keep / Reject decision. The original photos were not touched.")
+
+        self._tp_worker.finished.connect(done, Qt.QueuedConnection)
+        self._tp_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._tp_worker.finished.connect(self._tp_thread.quit)
+        self._tp_worker.failed.connect(self._tp_thread.quit)
+        self._tp_thread.start()
+
+    def _ai_check(self):
+        from .. import second_ai as sa
+
+        if not self.result:
+            return
+        todo = sa.needs_check(self.result.verdicts)
+        st = sa.load_settings()
+        if not st.ready:
+            QMessageBox.information(self, APP_NAME, f"{len(todo):,} of {len(self.result.verdicts):,} photos need an AI "
+                                    "check. They wait in Review for now.\n\nTo let a second AI look at them, add your "
+                                    "server in More › Second AI settings.")
+            return
+        n = min(len(todo), st.max_photos())
+        msg = (f"Send {n:,} doubtful photos to the second AI?\n\nOnly small JPG copies are sent (the whole photo at "
+               f"{sa.SEND_LONG_SIDE} px and a sheet of the faces).\nEstimated cost: ₹{st.cost(n):,.0f}  "
+               f"(your limit is ₹{st.limit:,.0f})")
+        if n < len(todo):
+            msg += f"\n\nThe limit covers {n:,} of {len(todo):,}; the least sure go first, the rest stay in Review."
+        if QMessageBox.question(self, APP_NAME, msg) != QMessageBox.Yes:
+            return
+        dlg = QProgressDialog("Asking the second AI…", "Stop", 0, n, self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._ai_thread = QThread()
+        self._ai_worker = _FnWorker(lambda prog: sa.run(self.result, st, progress=prog, cancel=lambda: stop["v"]))
+        self._ai_worker.moveToThread(self._ai_thread)
+        self._ai_thread.started.connect(self._ai_worker.run)
+        self._ai_worker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
+
+        def done(out):
+            dlg.close()
+            checked, spent, problems = out
+            for it in self.model.all:
+                v = self.result.verdicts.get(it.path)
+                if v is None or it.path in self.overrides:
+                    continue
+                it.verdict, it.reasons, it.doubts = v.verdict, v.reasons, list(v.doubts)
+                it.confidence, it.stage = v.confidence, v.stage or ""
+            self.model.set_filter(self.model.filter)
+            self._update_counts()
+            text = f"The second AI checked {checked:,} photos (about ₹{spent:,.0f})."
+            if problems:
+                text += "\n\nSome could not be checked:\n" + "\n".join(problems[:5])
+            QMessageBox.information(self, APP_NAME, text)
+
+        self._ai_worker.finished.connect(done, Qt.QueuedConnection)
+        self._ai_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._ai_worker.finished.connect(self._ai_thread.quit)
+        self._ai_worker.failed.connect(self._ai_thread.quit)
+        self._ai_thread.start()
+
+    def _rate_reason(self, good: bool):
+        """Thumbs up / down on a reason: saved, and used to teach the app which reasons are wrong."""
+        from .. import feedback
+
+        it = self._current()
+        if not it or not self.result:
+            return
+        if self.ratings.get(it.path) is good:
+            self.ratings.pop(it.path)
+            good = None
+        else:
+            self.ratings[it.path] = good
+        feedback.save_rating(self.result.folder, it.path, it.verdict, it.reasons, good)
+        self.detail.show_fixes(it, self.fixes.get(it.path), self.ratings.get(it.path))
 
     def _maybe_refresh_detail(self, key: str):
         it = self._current()
@@ -1582,7 +2646,7 @@ class ResultsPage(QWidget):
 
             log_event(self.result.folder, "ratings", photos=n)
             QMessageBox.information(
-                self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, "
+                self, APP_NAME, f"Saved ratings for {n:,} photos: Keep = 3 stars green, Review = 2 stars yellow, Duplicate = 1 star blue, "
                 "Reject = rejected flag, red.\n\nNew import: Lightroom shows them straight away.\n"
                 "Already in Lightroom: select the photos, then Metadata › Read Metadata from Files.\n\n"
                 "RAW photos get a small .xmp file next to them. For JPGs the rating is written inside the "
@@ -1619,7 +2683,9 @@ class ResultsPage(QWidget):
         night = int(QSettings(ORG, APP_NAME).value("arrange/night_from", 18))
         ordered, heads = gallery_order([str(p) for p in keeps], self.result.measurements, self.result.verdicts, night)
         keeps = [Path(p) for p in ordered]
-        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery", heads)
+        from .. import fixes as _fixes
+
+        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery", heads, _fixes.load(self.result.folder))
         self._gworker.moveToThread(self._gthread)
         self._gthread.started.connect(self._gworker.run)
         self._gworker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
@@ -1646,7 +2712,7 @@ class ResultsPage(QWidget):
     def _move(self):
         if not self.result:
             return
-        if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review and 3_Reject folders?\n\n"
+        if QMessageBox.question(self, APP_NAME, "Move the photos into 1_Keep, 2_Review, 3_Duplicates and 4_Reject folders?\n\n"
                                 "Nothing is deleted. You can move everything back from the same folder later.") != QMessageBox.Yes:
             return
         mapping: dict[str, str] = {}
@@ -1664,6 +2730,9 @@ class ResultsPage(QWidget):
     def _reload(self, mapping: dict[str, str]):
         """Photos moved: show them at their new paths, keeping "Keep best N" choices."""
         target = {mapping.get(p, p): v for p, v in self.target.items()}
+        from .. import fixes as _fixes
+
+        _fixes.moved(self.result.folder, mapping)
         self.load(self.result)
         self.target = target
         for it in self.model.all:
@@ -1690,6 +2759,170 @@ class ResultsPage(QWidget):
 # ----------------------------------------------------------------- window
 
 
+def _keep_awake(on: bool) -> None:
+    """Stop Windows sleeping in the middle of a long cull."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def _sleep_pc() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.powrprof.SetSuspendState(False, False, False)
+    except Exception:
+        pass
+
+
+class KeyPeopleDialog(QDialog):
+    """Tap the main people (bride, groom, close family). Their photos count as key photos:
+    never called "strangers", and checked for coverage."""
+
+    def __init__(self, result, parent=None):
+        from ..arrange import find_people
+        from ..scan import load_key_people
+
+        super().__init__(parent)
+        self.result = result
+        self.setWindowTitle(f"{APP_NAME} · Main people")
+        self.resize(900, 640)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("Tap the main people", "h2"))
+        lay.addWidget(_label("Bride, groom and close family. Photos with them are never called strangers, and you "
+                             "are warned if one of them has few kept photos.", "muted", wrap=True))
+        self.setStyleSheet(f"QToolButton {{ border: 2px solid {theme.BORDER}; border-radius: 10px; padding: 6px; }}"
+                           f"QToolButton:checked {{ border: 3px solid {theme.ACCENT}; background: {theme.CARD}; }}")
+        self.people = find_people(result.measurements, list(result.verdicts), result.verdicts)[:24]
+        chosen = load_key_people(result.folder)
+        grid = QGridLayout()
+        self.buttons: list[tuple[QToolButton, str | None]] = []
+        import numpy as np
+
+        from ..embeddings import unpack
+
+        for i, pr in enumerate(self.people):
+            ident = self._identity(pr)
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            b.setIconSize(QSize(110, 110))
+            n = len(pr.photos)
+            b.setText(f"{pr.name}\n{n:,} photo{'s' if n != 1 else ''}")
+            if ident and chosen:
+                b.setChecked(float((np.stack([unpack(c) for c in chosen]) @ unpack(ident)).max()) >= 0.6)
+            elif not chosen:
+                b.setChecked(pr.key)
+            pm = self._face(pr)
+            if pm is not None:
+                b.setIcon(QIcon(pm))
+            grid.addWidget(b, i // 6, i % 6)
+            self.buttons.append((b, ident))
+        lay.addLayout(grid)
+        if not self.people:
+            lay.addWidget(_label("No one appears in enough photos yet to tell who the main people are. "
+                                 "PickPerfect will judge without them.", "muted", wrap=True))
+        lay.addStretch()
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Use these people")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._save)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+    def _identity(self, pr) -> str | None:
+        if not pr.face:
+            return None
+        path, box = pr.face
+        for f in self.result.measurements.get(path, {}).get("faces") or []:
+            if tuple(f["box"]) == tuple(box) and f.get("identity"):
+                return f["identity"]
+        return None
+
+    def _face(self, pr) -> QPixmap | None:
+        if not pr.face:
+            return None
+        path, box = pr.face
+        f = thumb_path(self.result.folder, path)
+        img = QImage(str(f))
+        if img.isNull():
+            return None
+        x, y, w, h = box
+        W, H = img.width(), img.height()
+        cx, cy, side = (x + w / 2) * W, (y + h / 2) * H, max(w * W, h * H) * 1.6
+        r = QRect(int(cx - side / 2), int(cy - side / 2), int(side), int(side)).intersected(QRect(0, 0, W, H))
+        return QPixmap.fromImage(img.copy(r)).scaled(110, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    def _save(self):
+        from ..scan import save_key_people
+
+        ids = [ident for b, ident in self.buttons if b.isChecked() and ident]
+        save_key_people(self.result.folder, ids)
+        self.accept()
+
+
+class AccuracyDialog(QDialog):
+    """How well PickPerfect matches this photographer: Teach me guesses, reasons and this shoot."""
+
+    def __init__(self, result=None, overrides_n: int = 0, parent=None):
+        from ..feedback import reason_scores
+        from ..sortteach import accuracy_summary
+
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} · Accuracy")
+        self.resize(620, 520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("How well it matches you", "h2"))
+        a = accuracy_summary()
+        lines = []
+        if result is not None and result.verdicts:
+            n = len(result.verdicts)
+            lines.append(f"<b>This shoot:</b> you changed {overrides_n:,} of {n:,} decisions, so it matched you "
+                         f"<b>{1 - overrides_n / n:.0%}</b>.")
+        if a["match"] is not None:
+            lines.append(f"<b>Teach me by sorting:</b> its first guess matched you <b>{a['match']:.0%}</b> of "
+                         f"{a['guessed']:,} photos" + (f" ({a['match_recent']:.0%} on the latest 200)" if a['match_recent']
+                                                         is not None else "") + ".")
+        else:
+            lines.append("<b>Teach me by sorting:</b> not used yet. Sort 100+ photos there to see how often it "
+                         "guesses like you.")
+        rs = reason_scores()
+        if rs:
+            rows = "".join(f"<tr><td>{html_escape(k)}</td><td align=right>{up / max(up + down, 1):.0%} right</td>"
+                           f"<td align=right style='color:{theme.MUTED}'>👍 {up} · 👎 {down}</td></tr>"
+                           for k, (up, down) in sorted(rs.items(), key=lambda kv: -(kv[1][0] + kv[1][1])))
+            lines.append("<b>Reasons you rated:</b><table width=100%>" + rows + "</table>")
+        else:
+            lines.append("<b>Reasons:</b> rate reasons with 👍 / 👎 in the results to see which ones are right.")
+        t = _label("<br><br>".join(lines), None, wrap=True)
+        t.setTextFormat(Qt.RichText)
+        lay.addWidget(t)
+        lay.addStretch()
+        ok = QPushButton("Done")
+        ok.clicked.connect(self.accept)
+        lay.addWidget(ok, alignment=Qt.AlignRight)
+
+
+def html_escape(s: str) -> str:
+    import html
+
+    return html.escape(str(s))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1714,6 +2947,8 @@ class MainWindow(QMainWindow):
 
     def start_scan(self, folder: Path, shoot: str, strictness: str, recursive: bool):
         self._t0 = time.monotonic()
+        self._overnight = self.home.overnight.isChecked()
+        _keep_awake(True)
         self.scan_page.begin(folder)
         self.stack.setCurrentWidget(self.scan_page)
         self.thread = QThread()
@@ -1721,6 +2956,8 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.scan_page.update, Qt.QueuedConnection)
+        self.worker.photo.connect(self.scan_page.add_photo, Qt.QueuedConnection)
+        self.worker.stage.connect(self.scan_page.set_stage, Qt.QueuedConnection)
         self.worker.finished.connect(self._done, Qt.QueuedConnection)
         self.worker.failed.connect(self._failed, Qt.QueuedConnection)
         self.worker.finished.connect(self.thread.quit)
@@ -1741,13 +2978,14 @@ class MainWindow(QMainWindow):
 
     def _done(self, res: ScanResult):
         self.results.kind = self.worker.shoot if self.worker else "wedding"
+        self.results.strictness = self.worker.strictness if self.worker else "normal"
         try:
             from ..history import log_event, photo_dates
 
-            c = {k: sum(1 for v in res.verdicts.values() if v.verdict == k) for k in (KEEP, REVIEW, REJECT)}
+            c = {k: sum(1 for v in res.verdicts.values() if v.verdict == k) for k in (KEEP, REVIEW, DUPLICATE, REJECT)}
             first, last = photo_dates(res.measurements)
             log_event(res.folder, "cull", photos=len(res.verdicts) + len(res.errors), keep=c[KEEP],
-                      review=c[REVIEW], reject=c[REJECT], unreadable=len(res.errors),
+                      review=c[REVIEW], duplicate=c[DUPLICATE], reject=c[REJECT], unreadable=len(res.errors),
                       important=sum(1 for v in res.verdicts.values() if v.star),
                       photos_from=first, photos_to=last, complete=res.complete,
                       shoot_type=self.worker.shoot if self.worker else None,
@@ -1757,6 +2995,14 @@ class MainWindow(QMainWindow):
             traceback.print_exc()
         self.results.load(res)
         self.stack.setCurrentWidget(self.results)
+        _keep_awake(False)
+        if self.results.kind == "wedding" and res.complete and not getattr(self, "_overnight", False):
+            from ..scan import load_key_people
+
+            if not load_key_people(res.folder) and len(res.verdicts) >= 30:
+                QTimer.singleShot(400, self.results._key_people)     # tap the bride, groom and family once
+        if getattr(self, "_overnight", False) and res.complete:
+            QTimer.singleShot(60_000, _sleep_pc)     # a minute for the results to be saved and seen
 
     def _failed(self, tb: str):
         log = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "error.log"
@@ -1775,6 +3021,15 @@ class MainWindow(QMainWindow):
         if self.thread and self.thread.isRunning():
             self.thread.quit()
             self.thread.wait(5000)
+        # background jobs on the results page (strictness preview, AI check, stills, training pack)
+        for name in ("_sp_thread", "_ai_thread", "_vs_thread", "_tp_thread"):
+            t = getattr(self.results, name, None)
+            try:
+                if t is not None and t.isRunning():
+                    t.quit()
+                    t.wait()
+            except RuntimeError:
+                pass
         super().closeEvent(e)
 
 
@@ -1845,8 +3100,73 @@ def selftest(folder: Path, out: Path) -> int:
         summary["report"] = "ok" if write_shoot_report(res).stat().st_size > 1000 else "empty"
     except Exception as ex:
         summary["report"] = f"{type(ex).__name__}: {ex}"
+    import shutil
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="pp-selftest-"))
+    try:   # Brightness fix / Straighten: Lightroom settings written and taken off again, picture untouched
+        from .. import fixes, xmp
+
+        src = next(p for p in folder.iterdir() if p.suffix.lower() == ".jpg")
+        j = tmp / src.name
+        shutil.copy2(src, j)
+        tail = j.read_bytes()[-500:]
+        fixes.apply(tmp, str(j), exposure=1.2, straighten=-2.0)
+        d = xmp.read_develop(j)
+        fixes.undo(tmp, str(j))
+        summary["fixes"] = ("ok" if d["Exposure2012"] == "+1.20" and d["CropAngle"] == "-2.00"
+                            and xmp.read_develop(j)["Exposure2012"] is None and j.read_bytes()[-500:] == tail
+                            else f"bad: {d}")
+    except Exception as ex:
+        summary["fixes"] = f"{type(ex).__name__}: {ex}"
+    try:   # the server key is protected by Windows and reads back
+        from .. import second_ai as sa
+
+        blob = sa._protect(b"selftest-key")
+        summary["key_store"] = "ok" if sa._unprotect(blob) == b"selftest-key" and blob.startswith(
+            "dpapi:" if sys.platform == "win32" else "plain:") else f"bad: {blob[:10]}"
+    except Exception as ex:
+        summary["key_store"] = f"{type(ex).__name__}: {ex}"
+    try:   # video stills need OpenCV's video reader inside the frozen app
+        import cv2
+        import numpy as np
+
+        from ..videostills import stills_from_video
+
+        v = tmp / "clip.avi"
+        w = cv2.VideoWriter(str(v), cv2.VideoWriter_fourcc(*"MJPG"), 10, (160, 120))
+        for i in range(40):
+            w.write(np.full((120, 160, 3), (i * 6) % 255, np.uint8))
+        w.release()
+        summary["video_stills"] = "ok" if stills_from_video(v, tmp / "stills") else "no stills"
+    except Exception as ex:
+        summary["video_stills"] = f"{type(ex).__name__}: {ex}"
+    try:   # training pack: small copies + decisions
+        from ..trainpack import make_pack
+
+        root = make_pack(res, {}, tmp)
+        summary["training_pack"] = "ok" if (root / "labels.csv").stat().st_size > 50 and any(
+            (root / "photos").iterdir()) else "empty"
+    except Exception as ex:
+        summary["training_pack"] = f"{type(ex).__name__}: {ex}"
+    try:   # every window and dialog can be built inside the frozen app
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        theme.apply(app)
+        win = MainWindow()
+        win.results.load(res, preview=False)
+        for dlg in (ProfileDialog(win), SecondAIDialog(win), SortTeachDialog(win), KeyPeopleDialog(res, win),
+                    AccuracyDialog(res, 0, win), TeachDialog(win)):
+            dlg.deleteLater()
+        win.scan_page.strip.restart(folder)
+        for p, v in list(res.verdicts.items())[:3]:
+            win.scan_page.add_photo(p, v.verdict, v.stage or "", "")
+        summary["windows"] = "ok"
+    except Exception as ex:
+        summary["windows"] = f"{type(ex).__name__}: {ex}"
+    shutil.rmtree(tmp, ignore_errors=True)
     out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
     ok = (all(v == "ok" for v in summary["models"].values()) and not summary["faces_errors"]
+          and all(summary[k] == "ok" for k in ("fixes", "key_store", "video_stills", "training_pack", "windows"))
           and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
           and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok"
           and summary["heic"] == "ok" and summary["report"] == "ok")
