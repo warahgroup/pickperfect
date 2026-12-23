@@ -30,12 +30,12 @@ def test_closed_eyes_rejected_for_weddings_review_for_sports():
     assert "eyes closed" in decide_all(ms, get_preset("wedding"))["blink"].reasons[0]
 
 
-def test_small_background_face_with_closed_eyes_is_only_review():
+def test_small_background_face_with_closed_eyes_is_only_a_note():
     ms = {f"p{i}": _m([_face(), _face(w=0.02, rel=0.05)]) for i in range(5)}
     ms["bg"] = _m([_face(), _face(closed=True, w=0.02, rel=0.05)])
     v = decide_all(ms, get_preset("wedding"))["bg"]
-    assert v.verdict == REVIEW
-    assert "small in the frame" in v.reasons[0]
+    assert v.verdict == KEEP
+    assert any("small in the frame" in n for n in v.notes)
 
 
 def test_soft_face_on_sharp_background_is_rejected():

@@ -20,7 +20,7 @@ from .decide import DUPLICATE, LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, dec
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 17          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 18          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", DUPLICATE: "3_Duplicates", REJECT: "4_Reject"}
 OLD_FOLDER_NAMES = ("3_Reject",)      # earlier versions: still skipped and cleaned up
@@ -149,7 +149,9 @@ def measure_one(path: str, thumb: str | None = None) -> dict:
         res["blur"] = None
         res["faces_error"] = res.get("faces_error") or f"{type(e).__name__}: {e}"
     try:
-        res["subject"] = subjects.main_subject(img.bgr, img.detail)
+        found = subjects.detect(img.bgr)
+        res["people"] = subjects.people_boxes(found)
+        res["subject"] = subjects.main_subject(found, img.detail)
     except faces_errors() as e:
         res["subject"] = None
         res["faces_error"] = res.get("faces_error") or f"{type(e).__name__}: {e}"

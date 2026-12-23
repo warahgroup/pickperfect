@@ -83,7 +83,7 @@ def apply_tags(out: dict, measurements: dict[str, dict], tags: dict[str, list[st
         v.tags = [TAG_NAMES[t] for t in tg]
         if "detail" in tg:
             # judged on focus and light only: undo verdicts that were about people or the moment
-            people = ("No moment", "Weak frame", "Strangers", "Not about", "Blocked view")
+            people = ("No moment", "Weak moment", "Weak frame", "Strangers", "Not about", "Blocked view")
             if v.verdict in (REVIEW, REJECT) and v.reasons and all(r.startswith(people) or r.startswith("Needs AI")
                                                                      for r in v.reasons):
                 v.verdict, v.reasons, v.doubts, v.stage = KEEP, [], [], None

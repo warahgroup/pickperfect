@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from pickperfect import clarity
+from pickperfect import clarity, eyes
 from pickperfect.decide import KEEP, REJECT, REVIEW, decide_all
 from pickperfect.presets import get_preset
 
@@ -52,5 +52,44 @@ def test_burnt_out_measures_brighter_as_worse():
     assert "skin" not in a
 
 
-def test_lowered_eyes_on_a_portrait_go_to_review():
-    assert _verdict(_photo([_face(blink_left=0.5, blink_right=0.5)])) == REVIEW
+def test_shut_eyes_are_told_from_looking_down():
+    assert _verdict(_photo([_face(shut=0.3, open=-2.0)])) == REVIEW                       # nearly sure: ask
+    assert _verdict(_photo([_face(shut=2.0, open=-3.0, eyes_closed=True)])) == REJECT
+    looking_down = _face(shut=-1.0, open=-1.0, blink_left=0.6, blink_right=0.6)
+    v = decide_all({"a.jpg": _photo([looking_down])}, get_preset("wedding"))["a.jpg"]
+    assert v.verdict == KEEP and any("lowered" in n for n in v.notes)
+
+
+def test_one_blink_in_a_group_does_not_reject_but_the_main_person_does():
+    row = [_face(box=[0.1 + 0.2 * i, 0.2, 0.1, 0.15], size_rank=i) for i in range(4)]
+    guest = [*row[:3], {**row[3], "eyes_closed": True}]
+    main = [{**row[0], "eyes_closed": True}, *row[1:]]
+    assert _verdict(_photo(guest)) == KEEP
+    assert _verdict(_photo(main)) == REJECT
+
+
+def test_a_kiss_is_not_a_blink():
+    a = _face(box=[0.40, 0.3, 0.15, 0.2], eyes_closed=True)
+    b = _face(box=[0.53, 0.32, 0.15, 0.2], eyes_closed=True, size_rank=1)
+    assert _verdict(_photo([a, b])) == KEEP
+    assert _verdict(_photo([a, {**b, "box": [0.75, 0.32, 0.15, 0.2]}])) == REJECT
+
+
+def test_face_at_the_frame_edge_is_only_a_note():
+    assert _verdict(_photo([_face(box=[0.0, 0.2, 0.2, 0.3])])) == KEEP
+
+
+def test_eye_cut_out_is_level_and_centred():
+    img = np.zeros((600, 800, 3), np.uint8)
+    left, right = np.array([[300.0, 320.0]]), np.array([[400.0, 260.0]])      # a tilted head
+    for (x, y), colour in ((left[0], (0, 0, 255)), (right[0], (0, 255, 0))):
+        img[int(y) - 6:int(y) + 7, int(x) - 6:int(x) + 7] = colour
+    for scale in (1, 4):      # the same face from a small and a large file
+        big = np.kron(img, np.ones((scale, scale, 1), np.uint8))
+        crop = eyes.straightened(big, right * scale, left * scale)
+        assert crop.shape == (224, 224, 3)
+        ys, xs = np.nonzero(crop[..., 2] > 128)
+        yg, xg = np.nonzero(crop[..., 1] > 128)
+        assert abs(ys.mean() - yg.mean()) < 4 and abs(ys.mean() - 112) < 4
+        assert abs((xs.mean() + xg.mean()) / 2 - 112) < 4 and xs.mean() < xg.mean()
+    assert eyes.straightened(img, left, left + 5) is None

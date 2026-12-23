@@ -853,6 +853,8 @@ def face_crops(img: QImage, faces: list[dict], limit: int = 6) -> list[tuple[QPi
             note = "eyes closed"
         elif f.get("one_eye_closed"):
             note = "one eye closed"
+        elif (f.get("open") or 0.0) < 0:
+            note = "looking down or half closed"
         elif f.get("blink_left") is not None:
             note = "eyes open"
         else:

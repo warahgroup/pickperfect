@@ -131,9 +131,14 @@ def detect(bgr: np.ndarray) -> list[dict]:
     return out
 
 
-def main_subject(bgr: np.ndarray, detail: np.ndarray) -> dict | None:
-    """The most prominent subject (size x confidence, favouring the centre)."""
-    found = detect(bgr)
+def people_boxes(found: list[dict]) -> list[list[float]]:
+    """Where the people are, faces seen or not, largest first."""
+    boxes = [[round(v, 3) for v in d["box"]] for d in found if d["label"] == "person"]
+    return sorted(boxes, key=lambda b: -b[2] * b[3])[:20]
+
+
+def main_subject(found: list[dict], detail: np.ndarray) -> dict | None:
+    """The most prominent of the subjects found (size x confidence, favouring the centre)."""
     if not found:
         return None
 

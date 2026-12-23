@@ -7,12 +7,16 @@ photos full of texture, where a shaken frame still has plenty of edges.
 Here DINOv2 (already in the app for finding duplicates) looks at small cut-outs
 at normal viewing size: each main face, and the sharpest patch of the frame. A
 small set of weights, trained on about 1,800 photos that were blurred and shaken
-on purpose, turns that into one number: below 0 clear, above 0 blurred.
-It does not depend on the other photos of the shoot. Runs on this PC.
+on purpose and about 590 real ones judged by eye, turns that into one number:
+below 0 clear, above 0 blurred. It does not depend on the other photos of the
+shoot. Runs on this PC.
 
 The same file also spots over-bright photos: `burnt_out` compares the light and
 the clipped colours of the frame and faces with photos brightened on purpose.
 Counting pure white alone misses burnt skin, where only the red channel clips.
+
+clarity_weights.npz also holds the small weights of eyes.py (shut_*, open_*) and
+judge.py (moment_*, look_*).
 """
 
 from __future__ import annotations

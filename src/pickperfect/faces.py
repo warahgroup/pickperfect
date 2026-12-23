@@ -5,7 +5,8 @@ Pipeline per photo
    plugs in behind the same FaceDetector interface for "Maximum" mode).
 2. Each face is cut out of the 4096 px detail image with a margin.
 3. MediaPipe Face Landmarker reads that crop and gives blink and smile scores
-   (blendshapes) plus eye landmarks.
+   (blendshapes) plus eye landmarks. For the larger faces eyes.py then looks at
+   both eyes to tell a blink from looking down or laughing.
 4. Sharpness is measured on the face and on each eye in the detail image.
 5. Faces big enough get an identity code (SFace), used to group photos by
    person when arranging a shoot. It never leaves the PC.
@@ -20,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 import cv2
 import numpy as np
 
+from . import eyes
 from .checks import sharpness_in_region
 from .models import model_path
 
@@ -27,7 +29,9 @@ MIN_FACE_PX = 24            # faces smaller than this on the analysis image are 
 DETECT_SCORE = 0.75
 CROP_MARGIN = 0.45          # extra space around a face box for the landmarker
 LANDMARK_SIZE = 384         # face crops are resized to this for MediaPipe
-BLINK_CLOSED = 0.55         # blendshape score above which an eye counts as closed
+BLINK_CLOSED = 0.55         # blendshape score above which an eye counts as closed (faces too small for eyes.py)
+EYES_SHUT = 0.75            # eyes.py score above which both eyes are surely shut (0 to this: probably)
+EYES_MAX_FACES = 6          # the largest faces get the learned eye check
 
 IDENTITY_MIN_PX = 40        # faces narrower than this in the detail image get no identity code
 # 5-point template SFace was trained with (eyes, nose tip, mouth corners), 112 x 112
@@ -48,6 +52,8 @@ class Face:
     landmarks_found: bool = False
     blink_left: float | None = None          # 0 open .. 1 closed (image left)
     blink_right: float | None = None
+    shut: float | None = None                # learned (eyes.py): above 0 both eyes look shut
+    open: float | None = None                # learned (eyes.py): above 0 the eyes look open
     smile: float | None = None
     face_sharpness: float = 0.0
     face_px: float = 0.0                     # face width in pixels of the detail image (sharpness depends on it)
@@ -58,11 +64,15 @@ class Face:
 
     @property
     def eyes_closed(self) -> bool:
+        if self.shut is not None:
+            return self.shut >= EYES_SHUT and self.open < 0
         return (self.landmarks_found and self.blink_left is not None and self.blink_right is not None
                 and min(self.blink_left, self.blink_right) >= BLINK_CLOSED)
 
     @property
     def one_eye_closed(self) -> bool:
+        if self.open is not None and self.open >= 0:
+            return False
         return (self.landmarks_found and self.blink_left is not None and self.blink_right is not None
                 and max(self.blink_left, self.blink_right) >= BLINK_CLOSED and not self.eyes_closed)
 
@@ -266,6 +276,10 @@ def analyze_faces(bgr: np.ndarray, detail: np.ndarray, accurate: bool = True) ->
                 f.smile = round(float((bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0)) / 2), 3)
                 lm = res.face_landmarks[0]
                 pts = np.array([[p.x * cw + cx, p.y * ch + cy] for p in lm], np.float32)
+                if f.relative_size >= 0.3 and rank < EYES_MAX_FACES:
+                    seen = eyes.read(detail, pts[_EYE_A], pts[_EYE_B], bs)
+                    if seen is not None:
+                        f.shut, f.open = seen
                 eye_scores = []
                 for ids in (_EYE_A, _EYE_B):
                     eb = _eye_box(pts[ids])

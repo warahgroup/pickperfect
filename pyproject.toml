@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pickperfect"
-version = "0.3.1"
+version = "0.3.2"
 description = "Offline photo culling for Windows: finds blurry, shaky, badly exposed, duplicate and closed-eye photos"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -7,7 +7,8 @@ How they are found, all offline:
 1. Rituals (Tamil / South Indian weddings): what the photo shows is compared
    with descriptions of each ritual (SigLIP 2 reads images and words in the
    same space). Only photos that stand out for a ritual compared with the rest
-   of the same shoot count, so a normal stage photo is not a "thali" photo.
+   of the same shoot, and match it better than everyday wedding subjects,
+   count, so a normal stage photo or portrait is not a "thali" photo.
 2. Peak moments: when the photographers suddenly fire many frames within a
    few seconds (often from several cameras), something important is happening.
 3. The couple: the two most photographed people who appear together. Their
@@ -78,9 +79,23 @@ WEDDING_STYLES: dict[str, dict[str, tuple[str, list[str]]]] = {
         **_COMMON},
 }
 BASELINE = ["a photo at an indian wedding", "guests at a wedding", "a wedding venue with people"]
+# Everything else a wedding shoot is full of. A photo that matches one of these better than any
+# ritual is not that ritual, however much it stands out from the rest of the shoot. Nothing here
+# describes a fault (blurred, dark, from behind): a bad frame of a real ritual must keep its star.
+EVERYDAY = [
+    "a portrait of a bride", "a portrait of a woman", "a portrait of a man", "a woman in a saree", "a man in a suit",
+    "a bride and groom posing for a photo", "a couple smiling at the camera", "a couple kissing",
+    "a group of friends posing for a photo", "a child at a wedding", "a baby", "a bride walking",
+    "guests at a wedding reception", "people dancing at a party", "a crowd of people",
+    "people sitting at tables eating", "people standing and talking", "a musician playing on a stage",
+    "a traditional dance performance", "a person holding a glass and giving a speech",
+    "a woman getting her make-up or hair done", "a bride's dress", "a close-up of jewellery", "a wedding cake",
+    "flowers and wedding decoration", "a wedding venue with chairs", "food on a table", "a car", "a street scene",
+    "a temple or church building", "a dog or other animal"]
 
 RITUAL_Z = 2.2              # stands out this far from the rest of the shoot
 RITUAL_TOP = 0.04           # and is in the top 4% of the shoot for that ritual
+EVERYDAY_MARGIN = 0.01      # and matches the ritual better than any everyday subject by this much
 PEAK_WINDOW_S = 5.0         # frames within +-5 s
 PEAK_MIN_FRAMES = 10
 PEAK_FACTOR = 4.0           # times the shoot's usual pace
@@ -94,6 +109,22 @@ class Star:
 
 
 _PROTOS: dict[str, np.ndarray] = {}
+
+
+def _beats_everyday(x: np.ndarray, style: str) -> np.ndarray:
+    """For each photo and ritual: does it match the ritual clearly better than any everyday subject?"""
+    from .embeddings import siglip_text_embed
+
+    if "everyday" not in _PROTOS:
+        _PROTOS["everyday"] = siglip_text_embed(EVERYDAY)
+    if f"{style}:words" not in _PROTOS:
+        rituals = WEDDING_STYLES.get(style, RITUALS)
+        texts = [siglip_text_embed(rituals[k][1]) for k in rituals]
+        _PROTOS[f"{style}:words"] = np.concatenate(texts)
+        _PROTOS[f"{style}:owner"] = np.repeat(np.arange(len(texts)), [len(t) for t in texts])
+    match, owner = x @ _PROTOS[f"{style}:words"].T, _PROTOS[f"{style}:owner"]
+    best = np.stack([match[:, owner == j].max(axis=1) for j in range(owner.max() + 1)], axis=1)
+    return best >= (x @ _PROTOS["everyday"].T).max(axis=1)[:, None] + EVERYDAY_MARGIN
 
 
 def _protos(style: str = "Tamil Hindu") -> tuple[list[str], np.ndarray, np.ndarray] | None:
@@ -136,10 +167,11 @@ def find_rituals(measurements: dict[str, dict], style: str = "Tamil Hindu") -> d
     s = x @ protos.T - (x @ base)[:, None]          # how much more "ritual" than "any wedding photo"
     z = (s - s.mean(axis=0)) / (s.std(axis=0) + 1e-6)
     top = np.quantile(s, 1 - RITUAL_TOP, axis=0)
+    real = _beats_everyday(x, style)
     out: dict[str, Star] = {}
     for i, path in enumerate(paths):
         j = int(np.argmax(z[i]))
-        if z[i, j] >= RITUAL_Z and s[i, j] >= top[j] and s[i, j] > 0:
+        if z[i, j] >= RITUAL_Z and s[i, j] >= top[j] and s[i, j] > 0 and real[i, j]:
             out[path] = Star(rituals[keys[j]][0], f"ritual:{keys[j]}")
     return out
 
