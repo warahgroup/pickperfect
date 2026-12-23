@@ -37,10 +37,12 @@ def _write_jpg(path: Path, bgr, quality: int) -> None:
     path.write_bytes(buf.tobytes())
 
 
-def _export_one(src: Path, idx: int, out: Path) -> dict:
+def _export_one(src: Path, idx: int, out: Path, fix: dict | None = None) -> dict:
+    from .fixes import render
+
     img = load_for_analysis(src)
     base = f"{idx:05d}"
-    full = _resize(img.detail, FULL_SIZE)
+    full = render(_resize(img.detail, FULL_SIZE), fix)      # Brightness fix / Straighten, if the photographer used them
     _write_jpg(out / "photos" / f"{base}.jpg", full, 90)
     _write_jpg(out / "thumbs" / f"{base}.jpg", _resize(full, THUMB_SIZE), 82)
     h, w = full.shape[:2]
@@ -54,6 +56,7 @@ def export_gallery(
     progress: Callable[[int, int], None] | None = None,
     workers: int = 4,
     sections: list[str] | None = None,
+    fixes: dict[str, dict] | None = None,
 ) -> Path:
     """sections: a heading for each photo (e.g. "Highlights", "Sat 14 Feb · Day"), shown in order."""
     out = Path(out)
@@ -66,7 +69,7 @@ def export_gallery(
     items: list[dict | None] = [None] * len(photos)
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_export_one, p, i, out): i for i, p in enumerate(photos)}
+        futs = {ex.submit(_export_one, p, i, out, (fixes or {}).get(str(p))): i for i, p in enumerate(photos)}
         for f in futs:
             i = futs[f]
             try:

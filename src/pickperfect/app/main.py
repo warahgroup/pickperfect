@@ -419,9 +419,10 @@ class GalleryWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, photos: list[Path], out: Path, title: str, sections: list[str] | None = None):
+    def __init__(self, photos: list[Path], out: Path, title: str, sections: list[str] | None = None,
+                 fixes: dict | None = None):
         super().__init__()
-        self.photos, self.out, self.title, self.sections = photos, out, title, sections
+        self.photos, self.out, self.title, self.sections, self.fixes = photos, out, title, sections, fixes
 
     def run(self):
         from ..gallery import export_gallery
@@ -429,7 +430,7 @@ class GalleryWorker(QObject):
         try:
             self.finished.emit(export_gallery(self.photos, self.out, self.title,
                                               progress=lambda d, t: self.progress.emit(d, t),
-                                              sections=self.sections))
+                                              sections=self.sections, fixes=self.fixes))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -1377,10 +1378,26 @@ class ScanPage(QWidget):
         self.cancel.emit()
 
 
+def _fixed_pixmap(pm: QPixmap, entry: dict) -> QPixmap:
+    """The preview with Brightness fix / Straighten applied, so the photographer sees the result."""
+    import numpy as np
+
+    from ..fixes import render
+
+    img = pm.toImage().convertToFormat(QImage.Format_RGB888)
+    w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+    arr = np.frombuffer(img.constBits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 3].reshape(h, w, 3)
+    out = np.ascontiguousarray(render(arr[:, :, ::-1].copy(), entry)[:, :, ::-1])
+    q = QImage(out.data, w, h, 3 * w, QImage.Format_RGB888)
+    return QPixmap.fromImage(q.copy())
+
+
 class DetailPanel(QFrame):
     decide = Signal(str)
     jump = Signal(str)
     closer = Signal()
+    fix = Signal(str)          # "exposure" | "straighten" | "undo"
+    rate_reason = Signal(bool)  # the photographer agrees (True) or not with the reason shown
 
     def __init__(self):
         super().__init__()
@@ -1401,6 +1418,33 @@ class DetailPanel(QFrame):
         lay.addWidget(self.name)
         lay.addWidget(self.verdict)
         lay.addWidget(self.reasons)
+        fixes = QHBoxLayout()
+        self.bright_btn = QPushButton("☀ Brightness fix")
+        self.bright_btn.setToolTip("Brightens the photo the way Lightroom would (Exposure).\n"
+                                   "The photo itself is not changed: the setting is saved for Lightroom.")
+        self.bright_btn.clicked.connect(lambda: self.fix.emit("exposure"))
+        self.straight_btn = QPushButton("⟲ Straighten")
+        self.straight_btn.setToolTip("Levels the horizon and crops the empty corners (Lightroom crop angle).\n"
+                                     "The photo itself is not changed.")
+        self.straight_btn.clicked.connect(lambda: self.fix.emit("straighten"))
+        self.unfix_btn = QPushButton("Undo fix")
+        self.unfix_btn.clicked.connect(lambda: self.fix.emit("undo"))
+        for b in (self.bright_btn, self.straight_btn, self.unfix_btn):
+            fixes.addWidget(b)
+        lay.addLayout(fixes)
+        rate = QHBoxLayout()
+        self.rate_lbl = _label("Is the reason right?", "muted")
+        self.up_btn = QPushButton("👍")
+        self.down_btn = QPushButton("👎")
+        for b, good in ((self.up_btn, True), (self.down_btn, False)):
+            b.setFixedWidth(52)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, g=good: self.rate_reason.emit(g))
+        rate.addWidget(self.rate_lbl)
+        rate.addStretch()
+        rate.addWidget(self.up_btn)
+        rate.addWidget(self.down_btn)
+        lay.addLayout(rate)
         btns = QHBoxLayout()
         for key, text, obj in [(KEEP, "Keep  (P)", "keep"), (REVIEW, "Review  (R)", "review"),
                                (DUPLICATE, "Duplicate  (D)", "duplicate"), (REJECT, "Reject  (X)", "reject")]:
@@ -1415,6 +1459,24 @@ class DetailPanel(QFrame):
         lay.addWidget(self.closer_btn)
         self.hint = _label("Arrow keys to move  ·  P / R / D / X to decide  ·  C to look closer", "muted")
         lay.addWidget(self.hint)
+
+    def show_fixes(self, it: "Item | None", applied: dict | None, rated: bool | None) -> None:
+        applied = applied or {}
+        ok = bool(it and not it.error)
+        ev = (it.fix.get("exposure") if it else None)
+        ang = (it.fix.get("straighten") if it else None)
+        self.bright_btn.setVisible(ok and (ev is not None or "exposure" in applied))
+        self.straight_btn.setVisible(ok and (ang is not None or "straighten" in applied))
+        if ev is not None:
+            self.bright_btn.setText(f"☀ Brightness fix {ev:+.1f} EV" + ("  ✓" if "exposure" in applied else ""))
+        if ang is not None:
+            self.straight_btn.setText(f"⟲ Straighten {abs(ang):.1f}°" + ("  ✓" if "straighten" in applied else ""))
+        self.unfix_btn.setVisible(ok and bool(applied))
+        has_reason = ok and bool(it.reasons)
+        for w in (self.rate_lbl, self.up_btn, self.down_btn):
+            w.setVisible(has_reason)
+        self.up_btn.setChecked(rated is True)
+        self.down_btn.setChecked(rated is False)
 
     def show_item(self, it: "Item | None", pm: QPixmap | None, overridden: bool):
         if it is None:
@@ -1465,6 +1527,8 @@ class ResultsPage(QWidget):
         self.setObjectName("page")
         self.result: ScanResult | None = None
         self.overrides: dict[str, str] = {}
+        self.fixes: dict[str, dict] = {}
+        self.ratings: dict[str, bool] = {}
         self.target: dict[str, str] = {}   # from "Keep best N"; not learned from
         self.kind = "wedding"              # type of shoot, for naming moments
 
@@ -1497,6 +1561,10 @@ class ResultsPage(QWidget):
         menu.addAction("Keep only the best N photos…", self._target)
         menu.addAction("Shoot report (opens in your browser)", self._report)
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
+        menu.addSeparator()
+        menu.addAction("Straighten all tilted photos", lambda: self._fix_all("straighten"))
+        menu.addAction("Brightness fix on all dark photos", lambda: self._fix_all("exposure"))
+        menu.addAction("Take all fixes off", self._unfix_all)
         menu.addSeparator()
         menu.addAction("Simple sort into Keep / Review / Duplicates / Reject folders", self._move)
         more.setMenu(menu)
@@ -1539,6 +1607,8 @@ class ResultsPage(QWidget):
         self.detail = DetailPanel()
         self.detail.decide.connect(self._decide)
         self.detail.closer.connect(self._closer)
+        self.detail.fix.connect(self._fix)
+        self.detail.rate_reason.connect(self._rate_reason)
         body.addWidget(self.detail)
         lay.addLayout(body, 1)
 
@@ -1555,8 +1625,12 @@ class ResultsPage(QWidget):
         self.model: ResultsModel | None = None
 
     def load(self, res: ScanResult):
+        from .. import feedback, fixes as _fixes
+
         self.result = res
         self.overrides = overrides.load(res.folder)
+        self.fixes = _fixes.load(res.folder)
+        self.ratings = feedback.load_ratings(res.folder)
         self.target = {}
         self.model = ResultsModel(res.folder)
         items = []
@@ -1634,7 +1708,75 @@ class ResultsPage(QWidget):
     def _show(self, ix):
         it = ix.data(Qt.UserRole) if ix.isValid() else None
         pm = self.model.pixmap(it.path) if it else None
+        applied = self.fixes.get(it.path) if it else None
+        if pm is not None and applied:
+            pm = _fixed_pixmap(pm, applied)
         self.detail.show_item(it, pm, bool(it and it.path in self.overrides))
+        self.detail.show_fixes(it, applied, self.ratings.get(it.path) if it else None)
+
+    def _fix(self, kind: str):
+        from .. import fixes as _fixes
+
+        it = self._current()
+        if not it or it.error or not self.result:
+            return
+        try:
+            if kind == "undo":
+                _fixes.undo(self.result.folder, it.path)
+            elif kind == "exposure":
+                _fixes.apply(self.result.folder, it.path, exposure=it.fix.get("exposure"))
+            elif kind == "straighten":
+                _fixes.apply(self.result.folder, it.path, straighten=it.fix.get("straighten"))
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Could not save the fix for {it.name}:\n{e}")
+        self.fixes = _fixes.load(self.result.folder)
+        self._show(self.view.currentIndex())
+
+    def _fix_all(self, kind: str):
+        from .. import fixes as _fixes
+
+        if not self.result:
+            return
+        todo = [i for i in self.model.all if not i.error and i.fix.get(kind) is not None
+                and kind not in self.fixes.get(i.path, {}) and i.verdict != REJECT]
+        if not todo:
+            QMessageBox.information(self, APP_NAME, "No photos need this fix.")
+            return
+        failed = 0
+        for i in todo:
+            try:
+                _fixes.apply(self.result.folder, i.path, **{kind: i.fix[kind]})
+            except Exception:
+                failed += 1
+        self.fixes = _fixes.load(self.result.folder)
+        what = "Straightened" if kind == "straighten" else "Brightened"
+        QMessageBox.information(self, APP_NAME, f"{what} {len(todo) - failed:,} photos (saved for Lightroom; "
+                                f"the photos themselves are not changed)." + (f"\n{failed} could not be saved." if failed else ""))
+        self._show(self.view.currentIndex())
+
+    def _unfix_all(self):
+        from .. import fixes as _fixes
+
+        if self.result:
+            n = _fixes.undo_all(self.result.folder)
+            self.fixes = {}
+            QMessageBox.information(self, APP_NAME, f"Took the fixes off {n:,} photos.")
+            self._show(self.view.currentIndex())
+
+    def _rate_reason(self, good: bool):
+        """Thumbs up / down on a reason: saved, and used to teach the app which reasons are wrong."""
+        from .. import feedback
+
+        it = self._current()
+        if not it or not self.result:
+            return
+        if self.ratings.get(it.path) is good:
+            self.ratings.pop(it.path)
+            good = None
+        else:
+            self.ratings[it.path] = good
+        feedback.save_rating(self.result.folder, it.path, it.verdict, it.reasons, good)
+        self.detail.show_fixes(it, self.fixes.get(it.path), self.ratings.get(it.path))
 
     def _maybe_refresh_detail(self, key: str):
         it = self._current()
@@ -1814,7 +1956,9 @@ class ResultsPage(QWidget):
         night = int(QSettings(ORG, APP_NAME).value("arrange/night_from", 18))
         ordered, heads = gallery_order([str(p) for p in keeps], self.result.measurements, self.result.verdicts, night)
         keeps = [Path(p) for p in ordered]
-        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery", heads)
+        from .. import fixes as _fixes
+
+        self._gworker = GalleryWorker(keeps, out, title.strip() or "Gallery", heads, _fixes.load(self.result.folder))
         self._gworker.moveToThread(self._gthread)
         self._gthread.started.connect(self._gworker.run)
         self._gworker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
@@ -1859,6 +2003,9 @@ class ResultsPage(QWidget):
     def _reload(self, mapping: dict[str, str]):
         """Photos moved: show them at their new paths, keeping "Keep best N" choices."""
         target = {mapping.get(p, p): v for p, v in self.target.items()}
+        from .. import fixes as _fixes
+
+        _fixes.moved(self.result.folder, mapping)
         self.load(self.result)
         self.target = target
         for it in self.model.all:

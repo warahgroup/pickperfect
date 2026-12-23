@@ -198,6 +198,119 @@ def write_jpeg_rating(image: Path, rating: int, label: str, important: bool | No
         raise
 
 
+# ----------------------------------------------------------------- one-tap fixes (Lightroom develop settings)
+#
+# Brightness fix and Straighten never change the photo: they write Lightroom
+# develop settings (crs:) next to it, the same way Lightroom stores its own edits.
+# Lightroom, Camera Raw and Bridge show the fix; "Undo" puts the old values back.
+
+_CRS = "http://ns.adobe.com/camera-raw-settings/1.0/"
+DEVELOP_FIELDS = ("Exposure2012", "CropAngle", "HasCrop", "CropTop", "CropLeft", "CropBottom", "CropRight",
+                  "CropConstrainToWarp", "HasSettings")
+
+
+def _get_crs(text: str, name: str) -> str | None:
+    m = re.search(rf'crs:{name}\s*=\s*"([^"]*)"', text) or re.search(rf"<crs:{name}>([^<]*)</crs:{name}>", text)
+    return m.group(1) if m else None
+
+
+def _set_crs(text: str, name: str, value: str | None) -> str:
+    attr = re.compile(rf'\s*crs:{name}\s*=\s*"[^"]*"')
+    elem = re.compile(rf"\s*<crs:{name}>[^<]*</crs:{name}>")
+    if value is None:
+        return elem.sub("", attr.sub("", text, count=1), count=1)
+    v = escape(value, {'"': "&quot;"})
+    if attr.search(text):
+        return attr.sub(lambda m: m.group(0).split("=")[0] + f'="{v}"', text, count=1)
+    if elem.search(text):
+        return elem.sub(lambda m: m.group(0).split(">")[0] + f">{v}</crs:{name}>", text, count=1)
+    m = re.search(r"<rdf:Description\b", text)
+    if not m:
+        raise ValueError("no rdf:Description in XMP")
+    ins = f' crs:{name}="{v}"'
+    if "xmlns:crs=" not in text:
+        ins = f' xmlns:crs="{_CRS}"' + ins
+    return text[:m.end()] + ins + text[m.end():]
+
+
+def straighten_crop(angle: float, width: int, height: int) -> dict[str, str]:
+    """Lightroom settings that turn the photo by `angle` degrees and crop the empty corners
+    away, keeping the photo's shape (the biggest same-shape frame that fits)."""
+    import math
+
+    a = math.radians(abs(angle))
+    c, s_ = math.cos(a), math.sin(a)
+    w, h = float(max(width, 1)), float(max(height, 1))
+    k = min(w / (w * c + h * s_), h / (w * s_ + h * c))
+    inset = (1 - k) / 2
+    return {"CropAngle": f"{angle:.2f}", "HasCrop": "True", "CropConstrainToWarp": "1",
+            "CropTop": f"{inset:.6f}", "CropLeft": f"{inset:.6f}",
+            "CropBottom": f"{1 - inset:.6f}", "CropRight": f"{1 - inset:.6f}", "HasSettings": "True"}
+
+
+def _xmp_text(image: Path) -> tuple[str, str]:
+    """(where, text): the JPG's own XMP block, or the RAW's Lightroom sidecar."""
+    if image.suffix.lower() in JPEG_EXTS:
+        data = image.read_bytes()
+        segs, _ = _segments(data)
+        for m, s, e in segs:
+            if m == 0xE1 and data[s + 4:s + 4 + len(_XMP_SIG)] == _XMP_SIG:
+                return "jpeg", data[s + 4 + len(_XMP_SIG):e].decode("utf-8", errors="replace")
+        return "jpeg", ""
+    sc = image.with_suffix(".xmp")
+    return "sidecar", sc.read_text(encoding="utf-8", errors="replace") if sc.exists() else ""
+
+
+def read_develop(image: Path) -> dict[str, str | None]:
+    _, text = _xmp_text(image)
+    return {f: (_get_crs(text, f) if text else None) for f in DEVELOP_FIELDS}
+
+
+def write_develop(image: Path, values: dict[str, str | None]) -> None:
+    """Set (or, with None, remove) Lightroom develop settings for one photo. Rating, label,
+    keywords and every other setting already there are kept."""
+    where, text = _xmp_text(image)
+    if not text:
+        text = TEMPLATE.format(rating=0, label="")
+    for k, v in values.items():
+        text = _set_crs(text, k, v)
+    if where == "sidecar":
+        _atomic_write(image.with_suffix(".xmp"), text)
+        return
+    _write_jpeg_xmp(image, text)
+
+
+def _write_jpeg_xmp(image: Path, text: str) -> None:
+    data = image.read_bytes()
+    segs, _ = _segments(data)
+    xmp_seg = next(((s, e) for m, s, e in segs if m == 0xE1 and data[s + 4:s + 4 + len(_XMP_SIG)] == _XMP_SIG), None)
+    if xmp_seg:
+        start, end = xmp_seg
+    else:
+        start = 2
+        for m, s, e in segs:
+            if m in (0xE0, 0xE1):
+                start = e
+            else:
+                break
+        end = start
+    payload = _XMP_SIG + text.encode("utf-8")
+    if len(payload) + 2 > 0xFFFF:
+        raise ValueError("the XMP block in this JPG is too large to update")
+    seg = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    out = data[:start] + seg + data[end:]
+    _segments(out)
+    fd, tmp = tempfile.mkstemp(prefix=".pickperfect-", suffix=image.suffix, dir=image.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(out)
+        os.replace(tmp, image)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def read_jpeg_rating(image: Path) -> tuple[int | None, str | None]:
     data = image.read_bytes()
     segs, _ = _segments(data)
