@@ -20,7 +20,7 @@ from .decide import DUPLICATE, LABEL, RATING, REJECT, REVIEW, KEEP, Verdict, dec
 from .imageio import is_supported, load_for_analysis
 from .presets import Preset
 
-ANALYSIS_VERSION = 13          # bump when measurements change, to refresh caches
+ANALYSIS_VERSION = 15          # bump when measurements change, to refresh caches
 WORK_DIR = ".pickperfect"           # per-shoot folder for cache, report and undo log
 FOLDER_NAMES = {KEEP: "1_Keep", REVIEW: "2_Review", DUPLICATE: "3_Duplicates", REJECT: "4_Reject"}
 OLD_FOLDER_NAMES = ("3_Reject",)      # earlier versions: still skipped and cleaned up

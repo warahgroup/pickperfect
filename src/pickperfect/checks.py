@@ -33,6 +33,7 @@ class TechnicalResult:
     contrast: float = 0.5     # tonal range: 95th minus 5th brightness percentile (0..1); low = flat, dull
     saturation: float = 0.3   # mean colour saturation (0..1); low = muted, grey
     luma_p99: float = 255.0   # brightest 1%: low means nothing in the frame is properly lit
+    detail: float = 0.0       # raw fine-detail energy; only compared between near-identical frames of a burst
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -241,6 +242,7 @@ def analyze(bgr: np.ndarray) -> TechnicalResult:
         contrast=round(float(p95 - p5) / 255.0, 4),
         saturation=round(sat, 4),
         luma_p99=round(float(p99), 1),
+        detail=round(float(np.sqrt(cv2.Laplacian(gray.astype(np.float32), cv2.CV_32F, ksize=3).var())), 3),
         noise=round(noise, 2),
         sharp_region=tuple(round(v, 3) for v in region),
     )

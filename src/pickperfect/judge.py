@@ -58,8 +58,11 @@ BAD = {
 }
 
 
+MIN_PHOTOS = 30     # fewer photos than this: too few to say what is typical for the shoot
+
+
 def _robust_z(values: dict[str, float]) -> dict[str, float]:
-    if len(values) < 8:
+    if len(values) < MIN_PHOTOS:
         return {k: 0.0 for k in values}
     med = median(values.values())
     mad = median(abs(v - med) for v in values.values()) * 1.4826 or 1e-6

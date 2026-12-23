@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from pickperfect.decide import KEEP, REJECT, REVIEW
+from pickperfect.decide import DUPLICATE, KEEP, REJECT, REVIEW
 from pickperfect.models import verify_all
 from pickperfect.presets import get_preset
 from pickperfect.scan import scan
@@ -41,8 +41,8 @@ def test_burst_keeps_sharpest_and_rejects_weaker(tmp_path: Path):
     v = {Path(k).name: r for k, r in res.verdicts.items()}
     assert v["b2.jpg"].best_in_group and v["b2.jpg"].group_size == 3
     assert v["b2.jpg"].verdict == KEEP
-    assert v["b1.jpg"].verdict == REJECT
-    assert v["b3.jpg"].verdict in (REVIEW, REJECT)
+    assert v["b1.jpg"].verdict in (REJECT, DUPLICATE)
+    assert v["b3.jpg"].verdict in (REVIEW, DUPLICATE, REJECT)
     assert any("b2.jpg" in r for r in v["b3.jpg"].reasons)
     assert v["other.jpg"].group_size == 1
 
