@@ -11,7 +11,7 @@ import sqlite3
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -199,6 +199,7 @@ class ScanResult:
     errors: dict[str, str]
     seconds: float
     total: int = 0
+    warnings: list = field(default_factory=list)   # family coverage, stage line
 
     @property
     def complete(self) -> bool:
@@ -357,7 +358,15 @@ def scan(
         style_model = StyleModel.load()
         reason_model = ReasonModel.load()
     verdicts = decide_all(measurements, preset, style_model, reason_model, on_stage=on_stage)
-    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files))
+    warnings: list[str] = []
+    if preset.key == "wedding":
+        try:
+            from .extras import coverage_warnings
+
+            warnings = coverage_warnings(measurements, verdicts)
+        except Exception:
+            warnings = []
+    return ScanResult(folder, measurements, verdicts, errors, time.perf_counter() - t0, len(files), warnings)
 
 
 WORKER_GB = 2.0              # memory one helper needs with all the AI models loaded (measured ~1.8 GB)

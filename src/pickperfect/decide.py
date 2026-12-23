@@ -37,6 +37,7 @@ class Verdict:
     score: float = 0.0
     taste: float | None = None     # 0..1, from the "learn my style" model
     star: str | None = None        # ⭐ very important moment (never rejected automatically)
+    tags: list = field(default_factory=list)   # Detail shot, Candid, Posed, Kids, Elders
     notes: list[str] = field(default_factory=list)   # what was checked and is fine, in photographer terms
     stage: str | None = None       # the stage that removed or flagged it (see STAGES)
     group_rank: int = 0            # 1 = best of its group of similar frames
@@ -587,6 +588,17 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
     _apply_groups(out, view)
     say("Stage 5-6: second look at doubtful photos and safety checks")
     _apply_stars(out, view, preset, times)
+    if preset.judge_faces:
+        try:
+            from .extras import apply_tags, photobomb_hint, photo_tags
+
+            apply_tags(out, measurements, photo_tags(measurements))
+            for p, v in out.items():
+                hint = photobomb_hint(measurements[p])
+                if hint and v.verdict != "reject":
+                    v.notes.append(hint)
+        except Exception:
+            pass
     _finish(out)
     return out
 
@@ -863,6 +875,12 @@ def _apply_groups(out: dict[str, Verdict], measurements: dict[str, dict]) -> Non
             out[p].best_in_group = True
             out[p].reasons.append((f"Best of {len(members)} similar frames" + _why_best(best, members, measurements))
                                   if k == 0 else f"Also kept: #{k + 1} of {len(members)} similar frames")
+        try:
+            from .extras import face_swap_hints
+
+            out[best].notes.extend(face_swap_hints(best, members, measurements))
+        except Exception:
+            pass
         for p in alive:
             if p in picks:
                 continue

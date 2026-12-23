@@ -93,7 +93,7 @@ class ScanWorker(QObject):
 
 class Item:
     __slots__ = ("path", "name", "verdict", "reasons", "group", "group_size", "best", "error", "taste", "checked",
-                 "people", "star", "settings", "rank", "confidence", "doubts", "fix", "stage", "gpos")
+                 "people", "star", "settings", "rank", "confidence", "doubts", "fix", "stage", "gpos", "tags")
 
     def __init__(self, path, name, verdict, reasons, group=None, group_size=1, best=False, error=None, taste=None,
                  checked="", people="", star=None, settings=""):
@@ -110,6 +110,7 @@ class Item:
         self.fix: dict = {}       # {"exposure": +1.8} or {"straighten": -2.1}
         self.stage = ""           # the stage that flagged it
         self.gpos = ""            # "first" / "middle" / "last" / "only" inside a similar group, in view order
+        self.tags: list[str] = []   # Detail shot, Candid, Posed, Kids, Elders
 
 
 def people_text(m: dict) -> str:
@@ -1992,6 +1993,9 @@ class DetailPanel(QFrame):
             self.reasons.setText(f'<span style="color:{theme.MUTED}">{it.checked or "No problems found."}</span>')
         if it.people and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.TEXT}">👥 {it.people}</span>')
+        if it.tags and not it.error:
+            self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">🏷 '
+                                 f'{" · ".join(it.tags)}</span>')
         if it.doubts and not it.error:
             self.reasons.setText(self.reasons.text() + f'<br><span style="color:{theme.MUTED}">How sure: '
                                  f'{it.confidence:.0%}  ·  needs a second look</span>')
@@ -2151,6 +2155,7 @@ class ResultsPage(QWidget):
             it.doubts = list(getattr(v, "doubts", []) or [])
             it.fix = dict(getattr(v, "fix", {}) or {})
             it.stage = getattr(v, "stage", "") or ""
+            it.tags = list(getattr(v, "tags", []) or [])
         for path, err in res.errors.items():
             items.append(Item(path, Path(path).name, "error", [], error=err))
         items.sort(key=lambda i: i.name.lower())
@@ -2192,6 +2197,10 @@ class ResultsPage(QWidget):
             if need:
                 why = (f"{need:,} of {len(items):,} need an AI check"
                        + ("   ·   " + why if why else ""))
+            warn = getattr(self.result, "warnings", None) or []
+            if warn:
+                why = f"⚠ {len(warn)} coverage warning{'s' if len(warn) > 1 else ''}   ·   " + why
+            self.why.setToolTip("\n".join(warn) + ("\n\n" if warn else "") + "Why photos were rejected, most common first.")
             self.why.setText(why)
             from ..second_ai import needs_check
 
