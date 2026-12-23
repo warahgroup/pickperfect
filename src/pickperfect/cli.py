@@ -35,7 +35,25 @@ def main(argv: list[str] | None = None) -> int:
     u = sub.add_parser("undo", help="move photos back after --output folders")
     u.add_argument("folder", type=Path)
 
+    t = sub.add_parser("trainpack", help="turn a photographer's sorted wedding into a small training pack")
+    t.add_argument("--kept", type=Path, nargs="+", required=True, help="folder(s) of photos the photographer kept")
+    t.add_argument("--rejected", type=Path, nargs="+", required=True, help="folder(s) they rejected")
+    t.add_argument("--out", type=Path, required=True)
+    t.add_argument("--name", default="Sorted wedding")
+
     a = ap.parse_args(argv)
+    if a.cmd == "trainpack":
+        from .trainpack import pack_from_sorted
+
+        root = pack_from_sorted(a.kept, a.rejected, a.out, a.name, progress=_progress)
+        sys.stderr.write("\n")
+        print(f"Training pack: {root}")
+        import json as _json
+
+        st = _json.loads((root / "accuracy.json").read_text())
+        print(f"Matched the photographer: {st['match']:.0%}   safe (Review counted as fine): {st['safe']:.0%}   "
+              f"good photos rejected: {st['good_rejected']} of {st['photos']} photos")
+        return 0
     if a.cmd == "undo":
         n = undo_folders(a.folder)
         print(f"Moved {n} files back.")

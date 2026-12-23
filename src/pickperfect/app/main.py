@@ -1634,6 +1634,9 @@ class HomePage(QWidget):
         self.recursive = QCheckBox("Include sub-folders")
         self.recursive.setChecked(settings.value("recursive", "false") == "true")
         grid.addWidget(self.recursive)
+        self.overnight = QCheckBox("Overnight: keep the PC awake while it works, then put it to sleep when finished")
+        self.overnight.setToolTip("For big shoots: start it before bed. Results are saved, and the PC sleeps when done.")
+        grid.addWidget(self.overnight)
         outer.addWidget(card)
 
         bottom = QHBoxLayout()
@@ -2057,6 +2060,11 @@ class ResultsPage(QWidget):
         menu.addAction("History of this shoot", lambda: self.result and HistoryDialog(self.result.folder, self).exec())
         menu.addSeparator()
         menu.addAction("Second AI settings…", lambda: SecondAIDialog(self).exec())
+        menu.addAction("Accuracy: how well it matches you", lambda: AccuracyDialog(
+            self.result, len(self.overrides), self).exec())
+        menu.addSeparator()
+        menu.addAction("Video stills: best frames from the videos", self._video_stills)
+        menu.addAction("Training pack: small copies + your decisions…", self._training_pack)
         menu.addSeparator()
         menu.addAction("Straighten all tilted photos", lambda: self._fix_all("straighten"))
         menu.addAction("Brightness fix on all dark photos", lambda: self._fix_all("exposure"))
@@ -2339,6 +2347,68 @@ class ResultsPage(QWidget):
         self.load(self.result, preview=False)
         self._levels = levels
         self._fill_strict_box()
+
+    def _video_stills(self):
+        from ..videostills import OUT_DIR, make_stills
+
+        if not self.result:
+            return
+        folder = self.result.folder
+        dlg = QProgressDialog("Finding the best frames in the videos…", "Stop", 0, 0, self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._vs_thread = QThread()
+        self._vs_worker = _FnWorker(lambda prog: make_stills(folder, prog, lambda: stop["v"]))
+        self._vs_worker.moveToThread(self._vs_thread)
+        self._vs_thread.started.connect(self._vs_worker.run)
+        self._vs_worker.progress.connect(lambda d, t: (dlg.setMaximum(t), dlg.setValue(d)), Qt.QueuedConnection)
+
+        def done(out):
+            dlg.close()
+            nv, ns = out
+            QMessageBox.information(self, APP_NAME, "No videos in this shoot." if not nv else
+                                    f"Saved {ns:,} stills from {nv:,} videos in the \"{OUT_DIR}\" folder. "
+                                    "The videos were not changed.")
+
+        self._vs_worker.finished.connect(done, Qt.QueuedConnection)
+        self._vs_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._vs_worker.finished.connect(self._vs_thread.quit)
+        self._vs_worker.failed.connect(self._vs_thread.quit)
+        self._vs_thread.start()
+
+    def _training_pack(self):
+        from ..trainpack import make_pack
+
+        if not self.result:
+            return
+        out = QFileDialog.getExistingDirectory(self, "Where to save the training pack (an empty folder or a USB drive)")
+        if not out:
+            return
+        final = self.effective()
+        res = self.result
+        dlg = QProgressDialog("Making the training pack…", "Stop", 0, len(res.verdicts), self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        stop = {"v": False}
+        dlg.canceled.connect(lambda: stop.update(v=True))
+        self._tp_thread = QThread()
+        self._tp_worker = _FnWorker(lambda prog: make_pack(res, final, Path(out), prog, lambda: stop["v"]))
+        self._tp_worker.moveToThread(self._tp_thread)
+        self._tp_thread.started.connect(self._tp_worker.run)
+        self._tp_worker.progress.connect(lambda d, t: dlg.setValue(d), Qt.QueuedConnection)
+
+        def done(path):
+            dlg.close()
+            QMessageBox.information(self, APP_NAME, f"Training pack saved:\n{path}\n\nIt has small JPG copies, the "
+                                    "measurements and every Keep / Reject decision. The original photos were not touched.")
+
+        self._tp_worker.finished.connect(done, Qt.QueuedConnection)
+        self._tp_worker.failed.connect(lambda e: (dlg.close(), QMessageBox.warning(self, APP_NAME, e)), Qt.QueuedConnection)
+        self._tp_worker.finished.connect(self._tp_thread.quit)
+        self._tp_worker.failed.connect(self._tp_thread.quit)
+        self._tp_thread.start()
 
     def _ai_check(self):
         from .. import second_ai as sa
@@ -2662,6 +2732,79 @@ class ResultsPage(QWidget):
 # ----------------------------------------------------------------- window
 
 
+def _keep_awake(on: bool) -> None:
+    """Stop Windows sleeping in the middle of a long cull."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def _sleep_pc() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.powrprof.SetSuspendState(False, False, False)
+    except Exception:
+        pass
+
+
+class AccuracyDialog(QDialog):
+    """How well PickPerfect matches this photographer: Teach me guesses, reasons and this shoot."""
+
+    def __init__(self, result=None, overrides_n: int = 0, parent=None):
+        from ..feedback import reason_scores
+        from ..sortteach import accuracy_summary
+
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} · Accuracy")
+        self.resize(620, 520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.addWidget(_label("How well it matches you", "h2"))
+        a = accuracy_summary()
+        lines = []
+        if result is not None and result.verdicts:
+            n = len(result.verdicts)
+            lines.append(f"<b>This shoot:</b> you changed {overrides_n:,} of {n:,} decisions, so it matched you "
+                         f"<b>{1 - overrides_n / n:.0%}</b>.")
+        if a["match"] is not None:
+            lines.append(f"<b>Teach me by sorting:</b> its first guess matched you <b>{a['match']:.0%}</b> of "
+                         f"{a['guessed']:,} photos" + (f" ({a['match_recent']:.0%} on the latest 200)" if a['match_recent']
+                                                         is not None else "") + ".")
+        else:
+            lines.append("<b>Teach me by sorting:</b> not used yet. Sort 100+ photos there to see how often it "
+                         "guesses like you.")
+        rs = reason_scores()
+        if rs:
+            rows = "".join(f"<tr><td>{html_escape(k)}</td><td align=right>{up / max(up + down, 1):.0%} right</td>"
+                           f"<td align=right style='color:{theme.MUTED}'>👍 {up} · 👎 {down}</td></tr>"
+                           for k, (up, down) in sorted(rs.items(), key=lambda kv: -(kv[1][0] + kv[1][1])))
+            lines.append("<b>Reasons you rated:</b><table width=100%>" + rows + "</table>")
+        else:
+            lines.append("<b>Reasons:</b> rate reasons with 👍 / 👎 in the results to see which ones are right.")
+        t = _label("<br><br>".join(lines), None, wrap=True)
+        t.setTextFormat(Qt.RichText)
+        lay.addWidget(t)
+        lay.addStretch()
+        ok = QPushButton("Done")
+        ok.clicked.connect(self.accept)
+        lay.addWidget(ok, alignment=Qt.AlignRight)
+
+
+def html_escape(s: str) -> str:
+    import html
+
+    return html.escape(str(s))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2686,6 +2829,8 @@ class MainWindow(QMainWindow):
 
     def start_scan(self, folder: Path, shoot: str, strictness: str, recursive: bool):
         self._t0 = time.monotonic()
+        self._overnight = self.home.overnight.isChecked()
+        _keep_awake(True)
         self.scan_page.begin(folder)
         self.stack.setCurrentWidget(self.scan_page)
         self.thread = QThread()
@@ -2732,6 +2877,9 @@ class MainWindow(QMainWindow):
             traceback.print_exc()
         self.results.load(res)
         self.stack.setCurrentWidget(self.results)
+        _keep_awake(False)
+        if getattr(self, "_overnight", False) and res.complete:
+            QTimer.singleShot(60_000, _sleep_pc)     # a minute for the results to be saved and seen
 
     def _failed(self, tb: str):
         log = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME / "error.log"
