@@ -24,7 +24,7 @@ LABEL = {KEEP: "Green", REVIEW: "Yellow", DUPLICATE: "Blue", REJECT: "Red"}
 
 # The order photos are judged in. A photo is removed at the first stage it fails,
 # and the app shows which stage that was.
-STAGES = ("Exposure", "Focus", "Eyes and faces", "Moment", "Similar frames")
+STAGES = ("Exposure", "Focus", "Eyes and faces", "Moment", "Overall", "Similar frames")
 
 
 @dataclass
@@ -47,17 +47,35 @@ class Verdict:
     fix: dict = field(default_factory=dict)   # suggested one-tap fixes: {"exposure": +1.3} or {"straighten": -2.1}
     second_look: str | None = None  # the second AI's answer, when it ran
     strong_reject: bool = False    # at least one reject reason is clearly past its pass mark
+    faults: list[tuple] = field(default_factory=list)   # (kind, verdict, reason, strong) of every fault found
+    nobody: float | None = None    # judge.py: above 0 = nobody to look at
+    overall: float | None = None   # overall.py: everything weighed together, above 0 = more likely a bad photo
 
     def doubt(self, why: str) -> None:
         if why not in self.doubts:
             self.doubts.append(why)
 
-    def worsen(self, to: str, reason: str, strong: bool = True) -> None:
+    def worsen(self, to: str, reason: str, strong: bool = True, kind: str = "") -> None:
+        """kind: what sort of fault it is. The kinds in WEIGHED can be outweighed by the overall check."""
+        self.faults.append((kind, to, reason, strong))
         if to == REJECT and strong:
             self.strong_reject = True
         if _ORDER[to] > _ORDER[self.verdict]:
             self.verdict = to
         self.reasons.append(reason)
+
+    def outweigh(self, kinds: tuple) -> None:
+        """The photo is clearly good overall: faults of these kinds become notes and no longer decide."""
+        gone = [f for f in self.faults if f[0] in kinds]
+        self.faults = [f for f in self.faults if f[0] not in kinds]
+        for _, _, reason, _ in gone:
+            if reason in self.reasons:
+                self.reasons.remove(reason)
+            self.notes.append(f"{reason} (fine overall)")
+        self.verdict = max((f[1] for f in self.faults), key=_ORDER.get, default=KEEP)
+        self.strong_reject = any(f[1] == REJECT and f[3] for f in self.faults)
+        if self.verdict == KEEP:
+            self.stage = None
 
 
 def _sharp(m: dict, preset: Preset) -> float:
@@ -277,17 +295,26 @@ def _eyes_fine(m: dict, preset: Preset, ctx: "Ctx", gentle: float) -> bool:
     return True
 
 
+BLINK_FACE_MIN = 0.06    # share of the frame width
 LOWERED = 0.45       # average of both eyes' blink scores: looking down or half closed
 BLURRED, SOFT, SHARP_FACE = 0.0, -1.0, -2.0    # clarity.py scores: above 0 blurred, below -1 clear
 
 
-def _touching(shut: list[dict]) -> bool:
-    """Two people with closed eyes whose faces touch: a kiss, a hug, a forehead against a cheek."""
-    for a in range(len(shut)):
-        for b in range(a + 1, len(shut)):
-            (ax, ay, aw, ah), (bx, by, bw, bh) = shut[a]["box"], shut[b]["box"]
-            if min(ax + aw, bx + bw) - max(ax, bx) > -0.1 * min(aw, bw) and \
-                    min(ay + ah, by + bh) - max(ay, by) > 0.3 * min(ah, bh):
+def _touching(main: list[dict]) -> bool:
+    """A kiss, a hug, a forehead against a cheek: two main faces touch, one has its eyes closed and
+    the other has too, or is pressed so close that its eyes cannot be read."""
+    for f in main:
+        if not f.get("eyes_closed"):
+            continue
+        ax, ay, aw, ah = f["box"]
+        for g in main:
+            hidden = g.get("blink_left") is None
+            if g is f or not (g.get("eyes_closed") or hidden):
+                continue
+            bx, by, bw, bh = g["box"]
+            if min(ax + aw, bx + bw) - max(ax, bx) > -0.15 * min(aw, bw) and \
+                    min(ay + ah, by + bh) - max(ay, by) > 0.3 * min(ah, bh) and \
+                    0.5 <= ah / max(bh, 1e-6) <= 2:       # a small face behind is not part of the embrace
                 return True
     return False
 
@@ -313,14 +340,15 @@ def _clarity_verdict(v: "Verdict", m: dict, b: float, things: bool = False) -> N
     on_face = not things and any(f.get("blur") is not None for f in m.get("faces") or [])
     if b >= BLURRED:
         if m["blur_anisotropy"] >= 0.7:
-            v.worsen(REJECT, f"Camera shake: directional motion blur{_slow_shutter(m)}")
+            v.worsen(REJECT, f"Camera shake: directional motion blur{_slow_shutter(m)}", kind="focus")
         elif on_face and (m.get("blur") is not None and m["blur"] < SOFT):
             v.worsen(REJECT, "Missed focus: no main face is sharp; the sharpest part of the frame is somewhere else"
-                     + _slow_shutter(m))
+                     + _slow_shutter(m), kind="focus")
         else:
-            v.worsen(REJECT, "Missed focus or movement: nothing in the frame is sharp" + _slow_shutter(m))
+            v.worsen(REJECT, "Missed focus or movement: nothing in the frame is sharp" + _slow_shutter(m), kind="focus")
     elif b >= SOFT:
-        v.worsen(REVIEW, "Slightly soft: " + ("the main faces are" if on_face else "the frame is") + " not fully sharp")
+        v.worsen(REVIEW, "Slightly soft: " + ("the main faces are" if on_face else "the frame is") + " not fully sharp",
+                 kind="focus")
 
 
 def _focus_verdict(v: "Verdict", m: dict, preset: Preset, shoot_median: float, gentle: float,
@@ -346,12 +374,12 @@ def _focus_verdict(v: "Verdict", m: dict, preset: Preset, shoot_median: float, g
         what = "Missed focus: nothing in the frame is critically sharp" + _slow_shutter(m)
     near = _near(rel, preset.rel_reject_below * gentle)
     if s < preset.reject_below * gentle:
-        v.worsen(REJECT, what)
+        v.worsen(REJECT, what, kind="focus")
     elif rel < preset.rel_reject_below * gentle:
-        v.worsen(REJECT, f"{what} (detail {rel:.0%} of this shoot's sharp frames)", strong=not near)
+        v.worsen(REJECT, f"{what} (detail {rel:.0%} of this shoot's sharp frames)", strong=not near, kind="focus")
     elif s < preset.review_below * gentle or rel < preset.rel_review_below * gentle:
         v.worsen(REVIEW, f"Slightly soft: fine detail {rel:.0%} of this shoot's sharp frames"
-                 + (" (slight shake)" if shake else ""))
+                 + (" (slight shake)" if shake else ""), kind="focus")
     if _near(rel, preset.rel_reject_below * gentle):
         v.doubt("focus close to the pass mark")
 
@@ -365,25 +393,33 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
     main_ids = {i for i, _ in main}
     n = len(faces)
     shut = [f for _, f in main if f.get("eyes_closed")]
-    kiss = _touching(shut)
+    kiss = _touching([f for _, f in main])
     # one guest blinking in a group does not spoil the photo (a better frame of the same burst still
     # wins, see groups.frame_score); the person it is about, or half of the people, does
     spoiled = bool(shut) and not kiss and (2 * len(shut) >= len(main) or any(f.get("size_rank") == 0 for f in shut))
+    # bride and groom both look down at the cake, the rings or the fire: that is not a blink
+    together = any(not f.get("eyes_closed") and _lowered(f) for _, f in main)
+    # faces this small: the photo is about the scene, nobody sees the eyes at normal size
+    small = all(f["box"][2] < BLINK_FACE_MIN for f in shut)
     if kiss:
         v.notes.append("Eyes closed in a kiss or an embrace: part of the moment")
+    elif spoiled and (together or small):
+        spoiled = False
+        if together:
+            v.notes.append("They look down together: not a blink")
     for i, f in enumerate(faces):
         who = _who(i, n, f)
         if f.get("eyes_closed"):
             if i in main_ids and spoiled:
-                v.worsen(REJECT if preset.eyes_matter else REVIEW, f"Blink: eyes closed on {who}")
+                v.worsen(REJECT if preset.eyes_matter else REVIEW, f"Blink: eyes closed on {who}", kind="blink")
             elif i in main_ids and not kiss:
-                v.notes.append(f"Blink on {who}; everyone else is fine")
+                v.notes.append(f"Eyes closed on {who}")
             elif not kiss:
                 v.notes.append(f"Blink on {who}, small in the frame")
         elif i not in main_ids:
             continue
         elif len(main) == 1 and f.get("shut") is not None and f["shut"] >= 0 and f["open"] < 0:
-            v.worsen(REVIEW, f"Eyes look shut or nearly shut on {who}")     # one person's portrait: ask
+            v.worsen(REVIEW, f"Eyes look shut or nearly shut on {who}", kind="eyes")     # one person's portrait: ask
         elif f.get("one_eye_closed") or _lowered(f):
             # looking down at the hands or laughing is a normal wedding photo. In a burst the frame with
             # open eyes still wins (see groups.frame_score); alone, it is a note, not a reason to hold it back.
@@ -402,7 +438,8 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
                 rel = f["eye_sharpness"] / base if base else 1.0
                 limit = preset.rel_reject_below * gentle * (1.0 if f["blur"] > SHARP_FACE else 0.5)
                 if rel < limit and clearest is not None and clearest < SOFT:
-                    v.worsen(REVIEW, f"Eyes slightly soft at full size on {who} ({rel:.0%} of this shoot's sharp eyes)")
+                    v.worsen(REVIEW, f"Eyes slightly soft at full size on {who} ({rel:.0%} of this shoot's sharp eyes)",
+                             kind="focus")
             continue
         if clearest is not None:
             continue    # the learned check already judged the clearer main faces; one face in focus is enough
@@ -420,20 +457,20 @@ def _faces_verdict(v: "Verdict", m: dict, preset: Preset, face_median: float | N
         if soft and part == "eyes":
             if ctx is not None and frame_sharp >= 0.8 * ctx.shoot_median:
                 v.worsen(REJECT, f"Missed focus: {who}'s eyes are soft ({rel:.0%} of this shoot's sharp eyes); "
-                                 "the sharpest part of the frame is somewhere else", strong=not near)
+                                 "the sharpest part of the frame is somewhere else", strong=not near, kind="focus")
             else:
                 v.worsen(REJECT, f"Eyes not sharp on {who} ({rel:.0%} of this shoot's sharp eyes)"
-                         + (_slow_shutter(m) or ""), strong=not near)
+                         + (_slow_shutter(m) or ""), strong=not near, kind="focus")
         elif soft and base and rel < 0.5 * preset.rel_reject_below * gentle and frame_sharp > 2.5 * s:
             # eyes not measurable, but the whole face is far softer than the background: focus went behind
             v.worsen(REJECT, f"Missed focus: {who}'s face is soft ({rel:.0%} of this shoot's sharp faces) while "
-                             "the background is sharp")
+                             "the background is sharp", kind="focus")
         elif soft:
             # eyes could not be measured (glasses, turned head): never reject on skin texture alone
-            v.worsen(REVIEW, f"Face looks soft on {who}; the eyes could not be measured, please check")
+            v.worsen(REVIEW, f"Face looks soft on {who}; the eyes could not be measured, please check", kind="focus")
         elif rel < preset.rel_review_below * gentle:
             v.worsen(REVIEW, f"{'Eyes' if part == 'eyes' else 'Face'} slightly soft on {who} "
-                             f"({rel:.0%} of this shoot's sharp {part})")
+                             f"({rel:.0%} of this shoot's sharp {part})", kind="focus")
         if base and _near(rel, preset.rel_reject_below * gentle):
             v.doubt(f"{who}'s {part} close to the focus pass mark")
     # composition is the photographer's choice (tight crops are often on purpose): a note, never a verdict
@@ -479,14 +516,15 @@ def _burnt_verdict(v: "Verdict", m: dict) -> None:
             return
         if b["score"] >= BURNT_REJECT:
             v.worsen(REJECT, f"Overexposed skin: {b['skin_clipped']:.0%} of the face has lost its colour detail; "
-                             "it cannot be recovered in editing")
+                             "it cannot be recovered in editing", kind="light")
         elif b["score"] >= BURNT_REVIEW:
-            v.worsen(REVIEW, f"Overexposed skin: {b['skin_clipped']:.0%} of the face is close to burnt out")
+            v.worsen(REVIEW, f"Overexposed skin: {b['skin_clipped']:.0%} of the face is close to burnt out",
+                     kind="light")
     elif b["middle"] >= BURNT_MIDDLE:
         if b["score"] >= BURNT_FRAME_REJECT:
-            v.worsen(REJECT, "Overexposed: the whole frame is washed out, no detail to recover")
+            v.worsen(REJECT, "Overexposed: the whole frame is washed out, no detail to recover", kind="light")
         elif b["score"] >= BURNT_FRAME_REVIEW:
-            v.worsen(REVIEW, "Very bright frame: looks overexposed")
+            v.worsen(REVIEW, "Very bright frame: looks overexposed", kind="light")
 
 
 FIXABLE_EV = 2.0          # faces this many stops dark or less can be brightened cleanly (1.3 at ISO 6400+)
@@ -504,7 +542,7 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
         # even the brightest 1% (white dress, lamps) is dark. A low-key photo still has a properly lit part.
         stops = _under_stops(p99)
         v.worsen(REJECT, f"Severely underexposed: the whole frame is about {stops:.1f} stops too dark, nothing in "
-                         "it is properly lit; brightening that much leaves heavy grain")
+                         "it is properly lit; brightening that much leaves heavy grain", kind="unlit")
         return
     _burnt_verdict(v, m)
     if lit:
@@ -522,20 +560,21 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
         fixable = ev <= (FIXABLE_EV if noise_ok else 1.3)
         if blown > FACE_BLOWN_REJECT or bright > FACE_BRIGHT_REJECT:
             v.worsen(REJECT, f"Overexposed skin: {blown:.0%} of the face is clipped to pure white "
-                             f"(about {_ev(bright):+.1f} EV off; clipped skin cannot be recovered in editing)")
+                             f"(about {_ev(bright):+.1f} EV off; clipped skin cannot be recovered in editing)",
+                             kind="light")
         elif blown > FACE_BLOWN_REVIEW or bright > FACE_BRIGHT_REVIEW:
             v.worsen(REVIEW, f"Overexposed skin: {blown:.0%} of the face is clipped to pure white "
-                             f"(about {_ev(bright):+.1f} EV needed)")
+                             f"(about {_ev(bright):+.1f} EV needed)", kind="light")
         elif dark < dark_review and not fixable:
             v.worsen(REJECT, f"Underexposed faces: about {ev:.1f} stops too dark"
                              + (f" at ISO {int(iso)}" if iso else "") + "; brightening that much leaves heavy grain "
-                             "and muddy skin")
+                             "and muddy skin", kind="light")
         elif dark < dark_reject:
             v.worsen(REVIEW, f"Underexposed faces: about {ev:.1f} stops too dark, can be saved with the "
-                             f"Brightness fix (+{ev:.1f} EV)")
+                             f"Brightness fix (+{ev:.1f} EV)", kind="dim")
             v.fix["exposure"] = round(ev, 1)
         elif dark < dark_review:
-            v.worsen(REVIEW, f"Faces a little dark: Brightness fix +{ev:.1f} EV brings the skin back")
+            v.worsen(REVIEW, f"Faces a little dark: Brightness fix +{ev:.1f} EV brings the skin back", kind="dim")
             v.fix["exposure"] = round(ev, 1)
         if _near(dark, dark_review, 0.15) or _near(bright, FACE_BRIGHT_REVIEW, 0.04):
             v.doubt("face brightness close to the limit")
@@ -543,15 +582,16 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
         if m["highlights_clipped"] > WHOLE_FRAME_WASHED:
             if blown > FACE_BLOWN_REVIEW:
                 v.worsen(REJECT, f"Overexposed: {m['highlights_clipped']:.0%} of the frame and {blown:.0%} of a face "
-                                 "are clipped to pure white, no detail to recover")
+                                 "are clipped to pure white, no detail to recover", kind="light")
             elif faces_fine:
                 v.notes.append(f"Stage lights / bright backdrop ({m['highlights_clipped']:.0%} of the frame white): "
                                "faces are well exposed, so it is fine")
             else:
-                v.worsen(REVIEW, f"Very bright frame: {m['highlights_clipped']:.0%} clipped to pure white")
+                v.worsen(REVIEW, f"Very bright frame: {m['highlights_clipped']:.0%} clipped to pure white",
+                         kind="light")
         # homam smoke, haze and stage LEDs: with well-lit faces a flat frame is the mood, not a fault
         if contrast < FLAT_REJECT and sat < MUTED and dark < 70:
-            v.worsen(REVIEW, f"Flat, dull frame: tonal range only {contrast:.0%} and muted colour")
+            v.worsen(REVIEW, f"Flat, dull frame: tonal range only {contrast:.0%} and muted colour", kind="light")
         elif contrast < FLAT_REVIEW and faces_fine:
             v.notes.append("Smoke or haze (homam): soft, low-contrast light kept as the mood; faces are clearly lit")
         elif sat > STAGE_COLOUR and faces_fine:
@@ -559,23 +599,24 @@ def _exposure_verdict(v: "Verdict", m: dict, preset: Preset, ctx: "Ctx | None" =
         return
     hi = m["highlights_clipped"]
     if hi > max(0.35, 2.5 * preset.highlight_review):
-        v.worsen(REJECT, f"Overexposed: {hi:.0%} of the frame is blown to pure white, no detail to recover")
+        v.worsen(REJECT, f"Overexposed: {hi:.0%} of the frame is blown to pure white, no detail to recover",
+                 kind="light")
     elif hi > preset.highlight_review:
-        v.worsen(REVIEW, f"Highlights clipped: {hi:.0%} of the frame is pure white with no detail")
+        v.worsen(REVIEW, f"Highlights clipped: {hi:.0%} of the frame is pure white with no detail", kind="light")
     luma, p99 = m["mean_luma"], m.get("luma_p99", 255.0)
     if luma < preset.dark_luma_review and p99 >= 200 and m["highlights_clipped"] < 0.2 and contrast > 0.45:
         v.notes.append("Low-key / silhouette: dark on purpose, with a clear bright area")
     elif luma < preset.dark_luma_review and p99 < UNLIT_P99:
         v.worsen(REJECT, f"Severely underexposed: about {_ev(luma):+.1f} EV under and nothing in the frame is "
-                         "properly lit (no subject to bring back)")
+                         "properly lit (no subject to bring back)", kind="light")
     elif luma < preset.dark_luma_review and m["shadows_clipped"] > 0.3:
         v.worsen(REVIEW, f"Severely underexposed: about {_ev(luma):+.1f} EV needed, "
-                         f"{m['shadows_clipped']:.0%} of the frame crushed to black")
+                         f"{m['shadows_clipped']:.0%} of the frame crushed to black", kind="light")
     if contrast < FLAT_REJECT and sat < MUTED:
         v.worsen(REJECT, f"Flat, dull frame: tonal range only {contrast:.0%} and almost no colour; "
-                         "nothing in it stands out")
+                         "nothing in it stands out", kind="light")
     elif contrast < FLAT_REVIEW and luma < 90:
-        v.worsen(REVIEW, f"Dull, murky frame: tonal range {contrast:.0%} and dark ({_ev(luma):+.1f} EV)")
+        v.worsen(REVIEW, f"Dull, murky frame: tonal range {contrast:.0%} and dark ({_ev(luma):+.1f} EV)", kind="light")
 
 
 STAGE_COLOUR = 0.55          # mean saturation of a frame washed in coloured stage light
@@ -586,13 +627,14 @@ NOISY_ABS = 9.0              # noise level (0-255 scale) that shows as visible g
 def _frame_verdict(v: "Verdict", m: dict, noise_median: float) -> None:
     tilt, strength = abs(m.get("tilt_deg", 0.0)), m.get("tilt_strength", 0.0)
     if TILT_MIN <= tilt <= TILT_MAX and strength >= TILT_STRENGTH:
-        v.worsen(REVIEW, f"Tilted {tilt:.1f}°: horizon or verticals off level. Straighten fixes it in one tap")
+        v.worsen(REVIEW, f"Tilted {tilt:.1f}°: horizon or verticals off level. Straighten fixes it in one tap",
+                 kind="tilt")
         v.fix["straighten"] = round(-float(m.get("tilt_deg", 0.0)), 2)
     noise = m.get("noise", 0.0)
     iso = (m.get("shot") or {}).get("iso")
     if noise >= NOISY_ABS and noise >= 2.0 * max(noise_median, 1e-6):
         v.worsen(REVIEW, "Heavy noise: visible grain" + (f" at ISO {int(iso)}" if iso else "")
-                 + ", much more than the rest of this shoot")
+                 + ", much more than the rest of this shoot", kind="noise")
 
 
 TASTE_REVIEW_BELOW = 0.15
@@ -608,9 +650,9 @@ def _subject_verdict(v: "Verdict", m: dict, preset: Preset, subj_median: float |
     rel = s / subj_median if subj_median else 1.0
     what = subj["label"]
     if s < SUBJECT_ABS_REJECT * gentle or rel < preset.rel_reject_below * gentle:
-        v.worsen(REJECT, f"Missed focus on the main subject ({what})" + _slow_shutter(m))
+        v.worsen(REJECT, f"Missed focus on the main subject ({what})" + _slow_shutter(m), kind="focus")
     elif rel < preset.rel_review_below * gentle:
-        v.worsen(REVIEW, f"Main subject ({what}) slightly soft")
+        v.worsen(REVIEW, f"Main subject ({what}) slightly soft", kind="focus")
 
 
 def _reasons_verdict(v: "Verdict", m: dict, reason_model) -> None:
@@ -694,6 +736,13 @@ def quick_verdict(m: dict, preset: Preset, ctx: "Ctx", path: str = "") -> "Verdi
                                  _frame_verdict(v, m, ctx.noise_median)))
     if preset.judge_faces and path not in ctx.things:
         _staged(v, "Eyes and faces", lambda: _faces_verdict(v, m, preset, ctx.face_median, gentle, ctx))
+    try:
+        from . import overall
+
+        score = overall.score({path: m}).get(path)
+    except Exception:
+        score = None
+    _staged(v, "Overall", lambda: _overall_verdict(v, m, preset, score))
     return v
 
 
@@ -736,6 +785,7 @@ def decide_all(measurements: dict[str, dict], preset: Preset, style_model=None, 
     _staged_all(out, "Exposure", lambda: _missed_flash(out, measurements, times))
     say("Stage 3: expressions and strangers")
     _staged_all(out, "Moment", lambda: _moment_stage(out, measurements, preset, ctx))
+    _staged_all(out, "Overall", lambda: _overall_stage(out, measurements, preset, ctx))
     say("Stage 4: grouping similar frames and picking the best")
     _apply_groups(out, view)
     say("Stage 5-6: second look at doubtful photos and safety checks")
@@ -791,6 +841,7 @@ PASSERBY_FACE_MAX = 0.10      # largest face narrower than this share of the fra
 WEAK_MOMENT_Z = -2.0          # clearly weaker than most of this shoot
 VERY_WEAK_MOMENT_Z = -3.0
 NOBODY_REJECT, NOBODY_REVIEW = 1.0, 0.3     # judge.py's learned "nobody to look at" score
+PASSING_NOBODY = -1.0         # below this somebody is clearly worth looking at, known or not
 
 
 def key_people_photos(measurements: dict[str, dict]) -> set[str] | None:
@@ -827,20 +878,22 @@ def _moment_stage(out: dict[str, "Verdict"], measurements: dict[str, dict], pres
         things = ctx is not None and p in ctx.things
         ms = scores.get(p)
         if ms is not None:
-            v.moment = ms.z
+            v.moment, v.nobody = ms.z, ms.nobody
         z = ms.z if ms else 0.0
         faces = m.get("faces") or []
         n, smiling, _ = people_summary(m)
         if preset.judge_faces and faces and key is not None and not things:
             biggest = max(f["box"][2] for f in faces)
             looking = any(f.get("blink_left") is not None for f in faces)   # eyes readable = facing the camera
-            if p not in key and smiling == 0 and biggest < PASSERBY_FACE_MAX and (
+            # a guest can be the subject too: only a photo that shows nobody properly is "just passing"
+            empty = ms is None or ms.nobody is None or ms.nobody >= PASSING_NOBODY
+            if empty and p not in key and smiling == 0 and biggest < PASSERBY_FACE_MAX and (
                     z <= -0.5 or (ms and ms.looks_like in ("strangers walking past", "backs of people's heads"))):
                 v.worsen(REJECT, f"No moment: {'a guest' if n == 1 else f'{n} guests'} passing through the frame. "
                                  "None of the main people, nobody smiling"
-                                 + (" or looking at the camera" if not looking else ""))
+                                 + (" or looking at the camera" if not looking else ""), kind="moment")
                 continue
-            if p not in key and smiling == 0 and biggest < 2 * PASSERBY_FACE_MAX and z < 0:
+            if empty and p not in key and smiling == 0 and biggest < 2 * PASSERBY_FACE_MAX and z < 0:
                 v.doubt("unknown people, no expression: who is this photo about?")
         if ms is None:
             continue
@@ -849,15 +902,84 @@ def _moment_stage(out: dict[str, "Verdict"], measurements: dict[str, dict], pres
             sure = ms.nobody >= NOBODY_REJECT
             v.worsen(REJECT if sure else REVIEW,
                      "No moment: backs, hidden faces or a loose crowd, nobody to look at" if sure else
-                     "Weak moment: hardly anyone to look at in this frame")
+                     "Weak moment: hardly anyone to look at in this frame", kind="moment")
             continue
         if ms.looks_like == "someone blocking the view" and z < -1.0 and not _main_faces(m):
-            v.worsen(REVIEW, "Blocked view: someone stands between the camera and the subject")
+            v.worsen(REVIEW, "Blocked view: someone stands between the camera and the subject", kind="moment")
         elif z <= VERY_WEAK_MOMENT_Z and ms.looks_like and (key is None or p not in key) and not _main_faces(m):
-            v.worsen(REJECT, f"Weak frame: {ms.looks_like}; one of the weakest frames of this shoot")
+            v.worsen(REJECT, f"Weak frame: {ms.looks_like}; one of the weakest frames of this shoot", kind="moment")
         elif z <= WEAK_MOMENT_Z and ms.looks_like and not _main_faces(m):
             # only with a nameable fault: a low score alone also marks unusual but good photos
-            v.worsen(REVIEW, f"Weak frame: {ms.looks_like}; scores lower than most frames of this shoot")
+            v.worsen(REVIEW, f"Weak frame: {ms.looks_like}; scores lower than most frames of this shoot", kind="moment")
+
+
+# ----------------------------------------------------------------- everything weighed together
+
+WEIGHED = ("light", "dim", "focus", "eyes", "noise", "moment")   # faults a clearly good photo can outweigh
+OVERALL_GOOD, OVERALL_FINE = -1.0, -0.5       # overall.py: a reject reason is only a note below GOOD, a doubt below FINE
+OVERALL_WEAK, OVERALL_BAD = 1.0, 1.5          # no other check found a fault: ask above WEAK, reject above BAD
+OVERALL_AGREES = 0.5                          # another check already had a doubt: this much settles it
+OVERALL_PRESETS = ("wedding", "event", "general")     # trained on photos of people at events
+
+
+def _what_is_weak(m: dict, nobody: float | None) -> str:
+    """The measurements that pull a weak photo down, in words."""
+    lit = [f["luma"] for _, f in _main_faces(m) if f.get("luma") is not None]
+    clarity = _clarity(m)
+    burnt = (m.get("burnt") or {}).get("score", -9.0)
+    parts = []
+    if clarity is not None and clarity >= -1.5:
+        parts.append("focus is soft")
+    if burnt >= -0.5:
+        parts.append("the light is too bright")
+    elif (min(lit) if lit else m["mean_luma"]) < 60:
+        parts.append("the light is dull" if lit else "the frame is dark")
+    if (nobody is not None and nobody >= -1.0) or not (m.get("faces") or []):
+        parts.append("no clear face or subject to look at")
+    return " and ".join(parts) if parts else "light, focus and faces together score low"
+
+
+def _overall_verdict(v: "Verdict", m: dict, preset: Preset, score: float | None, nobody: float | None = None,
+                     known: bool = False) -> None:
+    """The last word on one photo, with everything weighed together (overall.py). It outweighs a single
+    fault on a clearly good photo and catches photos that are a little weak in every way."""
+    v.overall = score
+    if score is None or preset.key not in OVERALL_PRESETS:
+        return
+    if preset.key == "general" and not (m.get("faces") or m.get("people")):
+        return
+    kinds = {f[0] for f in v.faults if f[1] != KEEP}
+    if score < (OVERALL_GOOD if v.verdict == REJECT else OVERALL_FINE):
+        v.outweigh(WEIGHED)
+        v.doubts = []
+        return
+    if v.verdict == REJECT:
+        if score < 0 and kinds <= set(WEIGHED):
+            v.verdict, v.strong_reject = REVIEW, False
+            v.doubt("the checks disagree: one found a fault, the photo looks fine overall")
+        return
+    if known:
+        score -= 0.5                       # one of the main people is in it: needs clearer evidence
+    score += 2.5 * (preset.strictness - 1.0)     # gentle / strict, picked by the photographer
+    doubted = bool(kinds & {"light", "focus", "eyes", "moment", "noise"})
+    if score >= (OVERALL_AGREES if doubted else OVERALL_BAD):
+        v.worsen(REJECT, f"Weak photo overall: {_what_is_weak(m, nobody)}", kind="overall")
+    elif score >= OVERALL_WEAK and not doubted:
+        v.worsen(REVIEW, f"Weak photo overall: {_what_is_weak(m, nobody)}", kind="overall")
+        v.doubt("a little weak in several ways, no clear fault")
+
+
+def _overall_stage(out: dict[str, "Verdict"], measurements: dict[str, dict], preset: Preset, ctx: "Ctx") -> None:
+    if preset.key not in OVERALL_PRESETS:
+        return
+    try:
+        from . import overall
+
+        scores = overall.score(measurements)
+    except Exception:
+        return    # a missing model must never stop a cull: the single checks decide as before
+    for p, v in out.items():
+        _overall_verdict(v, measurements[p], preset, scores.get(p), v.nobody, bool(ctx.key and p in ctx.key))
 
 
 def _clock_fixed(measurements: dict[str, dict]) -> tuple[dict[str, dict], dict[str, float]]:
@@ -1095,6 +1217,7 @@ _CATEGORIES = [
     ("Heavy noise", "Noise"), ("Flash did not fire", "Missed flash"), ("Not your usual style", "Not your style"),
     ("Duplicate:", "Similar frame"), ("No moment", "No moment"),
     ("Weak moment", "No moment"), ("Weak frame", "Weak frame"),
+    ("Weak photo overall", "Weak overall"),
     ("Blocked view", "Blocked view"), ("Flat, dull", "Dull / flat"), ("Dull, murky", "Dull / flat"),
     ("Overexposed:", "Overexposed"),
 ]

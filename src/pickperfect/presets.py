@@ -32,6 +32,8 @@ class Preset:
     judge_faces: bool = True
     # which rituals are the ⭐ very important moments
     wedding_style: str = "Tamil Hindu"
+    # 0.8 gentle, 1.0 normal, 1.2 strict: already in the limits above, also shifts the overall check
+    strictness: float = 1.0
 
 
 PRESETS: dict[str, Preset] = {
@@ -64,4 +66,5 @@ def get_preset(shoot: str = "general", strictness: str = "normal", wedding_style
         rel_review_below=min(p.rel_review_below * f, 0.95),
         highlight_review=p.highlight_review / f,
         wedding_style=wedding_style,
+        strictness=f,
     )
