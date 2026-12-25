@@ -3071,6 +3071,8 @@ def selftest(folder: Path, out: Path) -> int:
         summary["text_model"] = "ok" if e.shape == (1, 768) else f"bad shape {e.shape}"
     except Exception as ex:
         summary["text_model"] = f"{type(ex).__name__}: {ex}"
+    # the overall check stays quiet when its weights are missing, so ask for it here
+    summary["overall"] = "ok" if any(v.overall is not None for v in res.verdicts.values()) else "no overall score"
     summary["identity_faces"] = sum(1 for m in res.measurements.values() for f in m.get("faces") or [] if f.get("identity"))
     try:   # arrange: Date > Day/Night > Keep/Reject with renaming, then put everything back
         from .. import layout
@@ -3171,7 +3173,7 @@ def selftest(folder: Path, out: Path) -> int:
           and all(summary[k] == "ok" for k in ("fixes", "key_store", "video_stills", "training_pack", "windows"))
           and not summary["embedding_errors"] and sum(summary["counts"].values()) > 0
           and summary["text_model"] == "ok" and summary["identity_faces"] > 0 and summary["arrange"] == "ok"
-          and summary["heic"] == "ok" and summary["report"] == "ok")
+          and summary["heic"] == "ok" and summary["report"] == "ok" and summary["overall"] == "ok")
     return 0 if ok else 1
 
 

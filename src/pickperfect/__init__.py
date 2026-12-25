@@ -1,3 +1,3 @@
 """Offline photo culling for photographers."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
